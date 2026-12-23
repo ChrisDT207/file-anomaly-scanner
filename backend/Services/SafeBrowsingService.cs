@@ -105,6 +105,18 @@ namespace FileAnomalyScanner.Services
 
             if (toQuery.Count == 0) return report;
 
+            // The API accepts at most 500 URLs per request
+            foreach (var chunk in toQuery.Chunk(500))
+            {
+                await QueryChunkAsync(chunk, settings.GoogleSafeBrowsingApiKey, report, cancellationToken);
+                if (report.ErrorMessage != null) break;
+            }
+
+            return report;
+        }
+
+        private async Task QueryChunkAsync(string[] toQuery, string apiKey, SafeBrowsingReport report, CancellationToken cancellationToken)
+        {
             try
             {
                 var payload = new
@@ -126,14 +138,14 @@ namespace FileAnomalyScanner.Services
                 var jsonBody = JsonSerializer.Serialize(payload);
                 var content = new StringContent(jsonBody, Encoding.UTF8, "application/json");
 
-                var urlEndpoint = $"https://safebrowsing.googleapis.com/v4/threatMatches:find?key={settings.GoogleSafeBrowsingApiKey}";
+                var urlEndpoint = $"https://safebrowsing.googleapis.com/v4/threatMatches:find?key={apiKey}";
                 using var response = await _httpClient.PostAsync(urlEndpoint, content, cancellationToken);
 
                 if (!response.IsSuccessStatusCode)
                 {
                     var errText = await response.Content.ReadAsStringAsync(cancellationToken);
                     report.ErrorMessage = $"Google Safe Browsing returned HTTP {(int)response.StatusCode}: {errText}";
-                    return report;
+                    return;
                 }
 
                 var responseJson = await response.Content.ReadAsStringAsync(cancellationToken);
@@ -173,7 +185,7 @@ namespace FileAnomalyScanner.Services
                     }
                 }
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
                 throw;
             }
@@ -181,8 +193,6 @@ namespace FileAnomalyScanner.Services
             {
                 report.ErrorMessage = $"Google Safe Browsing query exception: {ex.Message}";
             }
-
-            return report;
         }
 
         public async Task<TestApiResponse> TestConnectionAsync(string? testApiKey = null, CancellationToken cancellationToken = default)

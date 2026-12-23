@@ -18,6 +18,14 @@ namespace FileAnomalyScanner.Services
         private readonly HttpClient _httpClient;
         private readonly ISecuritySettingsService _settingsService;
         private readonly ConcurrentDictionary<string, VirusTotalReport> _cache = new(StringComparer.OrdinalIgnoreCase);
+        private static readonly TimeSpan LookupTimeout = TimeSpan.FromSeconds(10);
+        private static readonly TimeSpan NotFoundCacheLifetime = TimeSpan.FromMinutes(5);
+        private readonly ConcurrentDictionary<string, DateTime> _notFoundSince = new(StringComparer.OrdinalIgnoreCase);
+
+        // After a rate limit or connection failure, further lookups are skipped until this pause ends
+        private sealed record LookupPause(DateTime Until, string ApiKey, string Status, string Message);
+        private volatile LookupPause? _pause;
+
         private readonly ConcurrentDictionary<string, CloudSandboxReportDto> _behaviorCache = new(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<string, string> _proxyMappings = new(StringComparer.OrdinalIgnoreCase);
 
@@ -65,6 +73,14 @@ namespace FileAnomalyScanner.Services
             var targetHash = ResolveProxyHash(cleanHash);
             var permalink = $"https://www.virustotal.com/gui/file/{targetHash}";
 
+            // An unknown file may be uploaded or indexed later, so "not found" answers expire
+            if (_notFoundSince.TryGetValue(targetHash, out var since) && DateTime.UtcNow - since > NotFoundCacheLifetime)
+            {
+                _notFoundSince.TryRemove(targetHash, out _);
+                _cache.TryRemove(targetHash, out _);
+                _cache.TryRemove(cleanHash, out _);
+            }
+
             if (_cache.TryGetValue(targetHash, out var cachedTarget))
             {
                 return cachedTarget;
@@ -87,12 +103,27 @@ namespace FileAnomalyScanner.Services
                 return unconfiguredReport;
             }
 
+            var pause = _pause;
+            if (pause != null && pause.ApiKey == settings.VirusTotalApiKey && DateTime.UtcNow < pause.Until)
+            {
+                return new VirusTotalReport
+                {
+                    Sha256 = cleanHash,
+                    Status = pause.Status,
+                    Permalink = permalink,
+                    ErrorMessage = pause.Message
+                };
+            }
+
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(LookupTimeout);
+
             try
             {
                 using var request = new HttpRequestMessage(HttpMethod.Get, $"https://www.virustotal.com/api/v3/files/{targetHash}");
                 request.Headers.Add("x-apikey", settings.VirusTotalApiKey);
 
-                using var response = await _httpClient.SendAsync(request, cancellationToken);
+                using var response = await _httpClient.SendAsync(request, timeout.Token);
 
                 if (response.StatusCode == HttpStatusCode.NotFound)
                 {
@@ -103,6 +134,7 @@ namespace FileAnomalyScanner.Services
                         Permalink = permalink,
                         ErrorMessage = "File hash not found in VirusTotal database (unseen/novel or clean unique file)."
                     };
+                    _notFoundSince[targetHash] = DateTime.UtcNow;
                     _cache[targetHash] = notFoundReport;
                     _cache[cleanHash] = notFoundReport;
                     return notFoundReport;
@@ -110,6 +142,8 @@ namespace FileAnomalyScanner.Services
 
                 if (response.StatusCode == (HttpStatusCode)429)
                 {
+                    PauseLookups(settings.VirusTotalApiKey, TimeSpan.FromSeconds(60), "RateLimited",
+                        "VirusTotal API rate limit reached (Free public tier limit is 4 requests/min).");
                     return new VirusTotalReport
                     {
                         Sha256 = cleanHash,
@@ -142,14 +176,23 @@ namespace FileAnomalyScanner.Services
                     };
                 }
 
-                var json = await response.Content.ReadAsStringAsync(cancellationToken);
+                var json = await response.Content.ReadAsStringAsync(timeout.Token);
                 var report = ParseVirusTotalResponse(cleanHash, json, permalink);
-                _cache[targetHash] = report;
-                _cache[cleanHash] = report;
+                if (report.Status != "Error")
+                {
+                    _cache[targetHash] = report;
+                    _cache[cleanHash] = report;
+                }
                 return report;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
             }
             catch (Exception ex)
             {
+                PauseLookups(settings.VirusTotalApiKey, TimeSpan.FromSeconds(30), "Error",
+                    "VirusTotal could not be reached. Lookups are paused briefly.");
                 return new VirusTotalReport
                 {
                     Sha256 = cleanHash,
@@ -158,6 +201,11 @@ namespace FileAnomalyScanner.Services
                     ErrorMessage = $"Failed to query VirusTotal: {ex.Message}"
                 };
             }
+        }
+
+        private void PauseLookups(string apiKey, TimeSpan duration, string status, string message)
+        {
+            _pause = new LookupPause(DateTime.UtcNow + duration, apiKey, status, message);
         }
 
         public async Task<TestApiResponse> TestConnectionAsync(string? testApiKey = null, CancellationToken cancellationToken = default)
@@ -350,6 +398,12 @@ namespace FileAnomalyScanner.Services
             if (doc.RootElement.TryGetProperty("data", out var data) &&
                 data.TryGetProperty("id", out var idProp))
             {
+                // The uploaded file is about to be known, so forget earlier "not found" answers
+                foreach (var hash in _notFoundSince.Keys)
+                {
+                    _notFoundSince.TryRemove(hash, out _);
+                    _cache.TryRemove(hash, out _);
+                }
                 return idProp.GetString();
             }
 
@@ -423,8 +477,6 @@ namespace FileAnomalyScanner.Services
                         }
                     }
                 };
-                _behaviorCache[targetHash] = notFoundReport;
-                _behaviorCache[cleanHash] = notFoundReport;
                 return notFoundReport;
             }
 
@@ -456,8 +508,6 @@ namespace FileAnomalyScanner.Services
                     }
 
                     notFoundReport.VerdictSummary = CalculateVerdict(notFoundReport, avReport);
-                    _behaviorCache[targetHash] = notFoundReport;
-                    _behaviorCache[cleanHash] = notFoundReport;
                     return notFoundReport;
                 }
 

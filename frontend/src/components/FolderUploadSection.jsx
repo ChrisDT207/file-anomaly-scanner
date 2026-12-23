@@ -1,4 +1,4 @@
-import React, { useRef } from 'react';
+import React, { useRef, useMemo } from 'react';
 import { readInputDirectoryFiles } from '../utils/folderReader';
 
 export default function FolderUploadSection({
@@ -8,7 +8,9 @@ export default function FolderUploadSection({
   setFileItems,
   onStartScan,
   onClear,
+  onCancelScan,
   isScanning,
+  progress,
   addLog
 }) {
   const fileInputRef = useRef(null);
@@ -34,7 +36,8 @@ export default function FolderUploadSection({
     addLog(`[BROWSE] Selected directory '${folderName}' with ${files.length} file(s) (${sizeStr} MB).`);
   };
 
-  const totalBytes = fileItems.reduce((acc, curr) => acc + curr.file.size, 0);
+  const totalBytes = useMemo(() => fileItems.reduce((acc, curr) => acc + curr.file.size, 0), [fileItems]);
+  const percent = progress ? Math.floor((progress.processedFiles / progress.totalFiles) * 100) : 0;
   const sizeMb = (totalBytes / (1024 * 1024)).toFixed(2);
 
   return (
@@ -82,16 +85,38 @@ export default function FolderUploadSection({
           >
             {isScanning ? 'Scanning...' : 'Start Scan'}
           </button>
-          <button
-            type="button"
-            className="btn btn-secondary"
-            onClick={onClear}
-            disabled={isScanning || (fileItems.length === 0 && !folderPath)}
-          >
-            Clear
-          </button>
+          {isScanning ? (
+            <button type="button" className="btn btn-secondary" onClick={onCancelScan}>
+              Cancel
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={onClear}
+              disabled={fileItems.length === 0 && !folderPath}
+            >
+              Clear
+            </button>
+          )}
         </div>
       </div>
+
+      {isScanning && progress && (
+        <div className="scan-progress">
+          <div
+            className="scan-progress-track"
+            role="progressbar"
+            aria-label="Scan progress"
+            aria-valuenow={percent}
+            aria-valuemin={0}
+            aria-valuemax={100}
+          >
+            <div className="scan-progress-fill" style={{ width: `${percent}%` }} />
+          </div>
+          <span>{progress.processedFiles} of {progress.totalFiles} files ({percent}%)</span>
+        </div>
+      )}
 
       <div className="upload-metadata-bar">
         <span>Files Queued: <strong>{fileItems.length}</strong></span>

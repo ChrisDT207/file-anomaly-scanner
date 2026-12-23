@@ -7,6 +7,6 @@ namespace FileAnomalyScanner.Interfaces
 {
     public interface IScannerManager
     {
-        Task<ScanReportDto> ScanBatchAsync(IEnumerable<FileScanItem> items, CancellationToken cancellationToken = default);
+        Task<ScanReportDto> ScanBatchAsync(IReadOnlyList<FileScanItem> items, int totalFilesInScan, CancellationToken cancellationToken = default);
     }
 }

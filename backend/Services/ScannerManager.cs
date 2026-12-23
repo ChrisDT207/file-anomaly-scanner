@@ -13,6 +13,13 @@ namespace FileAnomalyScanner.Services
 {
     public class ScannerManager : IScannerManager
     {
+        private const int MaxConcurrentLookups = 4;
+
+        private static readonly HashSet<string> HighRiskExtensions = new(StringComparer.OrdinalIgnoreCase)
+        {
+            ".exe", ".dll", ".scr", ".ps1", ".bat", ".vbs", ".cmd", ".jar"
+        };
+
         private readonly IMagicByteValidator _magicByteValidator;
         private readonly IEntropyCalculator _entropyCalculator;
         private readonly IArchiveExtractorService _archiveExtractor;
@@ -48,425 +55,486 @@ namespace FileAnomalyScanner.Services
             _settingsService = settingsService;
         }
 
-        public async Task<ScanReportDto> ScanBatchAsync(IEnumerable<FileScanItem> items, CancellationToken cancellationToken = default)
+        public async Task<ScanReportDto> ScanBatchAsync(IReadOnlyList<FileScanItem> items, int totalFilesInScan, CancellationToken cancellationToken = default)
         {
             var stopwatch = Stopwatch.StartNew();
             var consoleLogs = new List<string>();
-            var anomalies = new List<FileAnomalyRecord>();
-            var filesMetadata = new List<FileScanMetadata>();
-
-            int totalFiles = 0;
-            long totalBytes = 0;
-            int vtLookupsCount = 0;
 
             var settings = _settingsService.GetSettings();
             bool vtActive = _virusTotalService.IsEnabledAndConfigured();
-            bool sbActive = _safeBrowsingService.IsEnabledAndConfigured();
+            bool sbActive = _safeBrowsingService.IsEnabledAndConfigured() && settings.CheckEmbeddedUrlsWithSafeBrowsing;
 
             Log(consoleLogs, "INITIALIZE", "ScannerManager pipeline initialized. Ready to process batch.");
-            if (vtActive)
+            Log(consoleLogs, "THREAT INTEL", vtActive
+                ? $"VirusTotal v3 API active (Max batch lookups: {settings.MaxVirusTotalLookupsPerBatch})."
+                : "VirusTotal unconfigured or disabled. SHA-256 hashes generated with 1-click lookup links.");
+            Log(consoleLogs, "THREAT INTEL", sbActive
+                ? "Google Safe Browsing v4 active. Script and document URLs will be verified against Google threat database."
+                : "Google Safe Browsing unconfigured or disabled. URL threats will not be verified remotely.");
+
+            var scans = items.Select(item => new FileScan(item)).ToList();
+
+            // Phase 1: local analysis is CPU-bound, so files are processed in parallel. One core stays free for the UI.
+            var parallelOptions = new ParallelOptions
             {
-                Log(consoleLogs, "THREAT INTEL", $"VirusTotal v3 API active (Max batch lookups: {settings.MaxVirusTotalLookupsPerBatch}).");
-            }
-            else
+                MaxDegreeOfParallelism = Math.Max(1, Environment.ProcessorCount - 1),
+                CancellationToken = cancellationToken
+            };
+            await Parallel.ForEachAsync(scans, parallelOptions, async (scan, token) =>
+                await RunGuardedAsync(scan, () => InspectLocallyAsync(scan, sbActive, token)));
+
+            // Phase 2: network lookups for the whole batch at once
+            var analysed = scans.Where(s => !s.Failed).ToList();
+            await Task.WhenAll(
+                QueryVirusTotalAsync(analysed, vtActive, settings.MaxVirusTotalLookupsPerBatch, totalFilesInScan, cancellationToken),
+                sbActive ? QuerySafeBrowsingAsync(analysed, cancellationToken) : Task.CompletedTask);
+
+            // Phase 3: verdicts, merged in the original file order
+            foreach (var scan in analysed)
             {
-                Log(consoleLogs, "THREAT INTEL", "VirusTotal unconfigured or disabled. SHA-256 hashes generated with 1-click lookup links.");
-            }
-
-            if (sbActive)
-            {
-                Log(consoleLogs, "THREAT INTEL", "Google Safe Browsing v4 active. Script and document URLs will be verified against Google threat database.");
-            }
-            else
-            {
-                Log(consoleLogs, "THREAT INTEL", "Google Safe Browsing unconfigured or disabled. URL threats will not be verified remotely.");
-            }
-
-            var itemList = items.ToList();
-
-            foreach (var item in itemList)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                totalFiles++;
-                totalBytes += item.SizeBytes;
-
-                var displayPath = string.IsNullOrWhiteSpace(item.RelativePath) ? item.FileName : item.RelativePath;
-                var ext = Path.GetExtension(item.FileName).ToLowerInvariant();
-
-                double entropy = 0.0;
-                double peakBlockEntropy = 0.0;
-                string detectedType = "Unknown";
-                var fileAnomalies = new List<FileAnomalyRecord>();
-                VirusTotalReport? vtReport = null;
-                SafeBrowsingReport? sbReport = null;
-                string sha256 = string.Empty;
-                string? proxyTelemetryHash = null;
-
-                try
+                await RunGuardedAsync(scan, () =>
                 {
-                    // 1. High-Performance Zero-OOM Streaming Inspection (ArrayPool, IncrementalHash, Histogram Entropy)
-                    var streamingResult = await _streamingInspector.InspectBytesAsync(item.Content, cancellationToken);
-                    sha256 = streamingResult.Sha256;
-                    entropy = streamingResult.OverallEntropy;
-                    peakBlockEntropy = streamingResult.PeakBlockEntropy;
-
-                    proxyTelemetryHash = DemoTelemetryProxy.GetProxyHash(item.FileName, displayPath);
-                    if (!string.IsNullOrWhiteSpace(proxyTelemetryHash))
-                    {
-                        _virusTotalService.RegisterProxyMapping(sha256, proxyTelemetryHash);
-                        Log(consoleLogs, "DEMO-PROXY", $"Mapped demo file '{displayPath}' (physical SHA-256: {sha256[..Math.Min(12, sha256.Length)]}...) to public telemetry hash: {proxyTelemetryHash[..12]}...");
-                    }
-
-                    Log(consoleLogs, "INSPECT", $"Ingesting [{totalFiles}]: {displayPath} ({item.SizeBytes} bytes | SHA256: {sha256[..Math.Min(12, sha256.Length)]}... | Entropy: {entropy:F2}/8.00 | Peak: {peakBlockEntropy:F2})...");
-
-                    // Assess overall entropy
-                    var (isEntropyAnomalous, entropySeverity, entropyDesc) = _entropyCalculator.AssessEntropy(item.FileName, entropy);
-                    if (isEntropyAnomalous)
-                    {
-                        Log(consoleLogs, "WARN", $"Entropy flag on '{displayPath}': {entropy:F2}/8.00 - {entropyDesc}");
-                        fileAnomalies.Add(new FileAnomalyRecord
-                        {
-                            FilePath = displayPath,
-                            FileName = item.FileName,
-                            FileSizeBytes = item.SizeBytes,
-                            Category = "Entropy Anomaly",
-                            Title = "Unexpected Entropy Rating",
-                            Details = entropyDesc,
-                            Severity = entropySeverity,
-                            Entropy = entropy,
-                            ClaimedExtension = ext,
-                            Sha256Hash = sha256,
-                            TelemetryLookupHash = proxyTelemetryHash
-                        });
-                    }
-
-                    // Sliding window packed/encrypted section alert
-                    if (streamingResult.HasSuspiciousHighEntropySection && !ext.Equals(".zip", StringComparison.OrdinalIgnoreCase) && !ext.Equals(".gz", StringComparison.OrdinalIgnoreCase))
-                    {
-                        Log(consoleLogs, "WARN", $"Sliding window entropy alert on '{displayPath}': Peak {peakBlockEntropy:F2}/8.00 in 64KB chunk buffer.");
-                        fileAnomalies.Add(new FileAnomalyRecord
-                        {
-                            FilePath = displayPath,
-                            FileName = item.FileName,
-                            FileSizeBytes = item.SizeBytes,
-                            Category = "Sliding Window Entropy Anomaly",
-                            Title = "Packed / Encrypted Section Detected",
-                            Details = $"Detected concentrated high-entropy block (Peak: {peakBlockEntropy:F2}/8.00) in 64KB buffer window. Common indicator of packed crypters or encrypted binary overlays.",
-                            Severity = AnomalySeverity.High,
-                            Entropy = entropy,
-                            ClaimedExtension = ext,
-                            Sha256Hash = sha256,
-                            TelemetryLookupHash = proxyTelemetryHash
-                        });
-                    }
-
-                    // 2. Validate Magic Bytes vs File Extension (using captured header buffer)
-                    var (isMagicMatch, magicType, magicDetails) = _magicByteValidator.Validate(item.FileName, streamingResult.HeaderBytes);
-                    detectedType = magicType;
-
-                    if (!isMagicMatch)
-                    {
-                        var severity = detectedType.Contains("PE Executable") || detectedType.Contains("ELF Binary")
-                            ? AnomalySeverity.Critical
-                            : AnomalySeverity.High;
-
-                        Log(consoleLogs, "ALERT", $"Magic byte mismatch on '{displayPath}': Declared '{ext}' vs Detected '{detectedType}'");
-
-                        fileAnomalies.Add(new FileAnomalyRecord
-                        {
-                            FilePath = displayPath,
-                            FileName = item.FileName,
-                            FileSizeBytes = item.SizeBytes,
-                            Category = "Header / Extension Mismatch",
-                            Title = "Spoofed File Extension / Masqueraded Header",
-                            Details = magicDetails,
-                            Severity = severity,
-                            Entropy = entropy,
-                            ClaimedExtension = ext,
-                            DetectedType = detectedType,
-                            IsMagicByteMismatch = true,
-                            Sha256Hash = sha256,
-                            TelemetryLookupHash = proxyTelemetryHash
-                        });
-                    }
-
-                    // 3. Scan for Suspicious Heuristic Signatures (RTLO, double extension, polyglot stubs, webshells)
-                    var signatureAnomalies = _signatureManager.ScanForSignatures(displayPath, item.FileName, item.Content, entropy);
-                    foreach (var sigAnomaly in signatureAnomalies)
-                    {
-                        sigAnomaly.Sha256Hash = sha256;
-                        sigAnomaly.TelemetryLookupHash = proxyTelemetryHash;
-                        Log(consoleLogs, "ALERT", $"Signature anomaly on '{displayPath}': {sigAnomaly.Title}");
-                        fileAnomalies.Add(sigAnomaly);
-                    }
-
-                    // 4. Abstract Syntax Tree (AST) PowerShell Obfuscation Inspection
-                    if (_powerShellAstScanner.IsPowerShellTarget(item.FileName, streamingResult.TextSnippet))
-                    {
-                        string scriptContent = !string.IsNullOrEmpty(streamingResult.TextSnippet) 
-                            ? streamingResult.TextSnippet 
-                            : System.Text.Encoding.UTF8.GetString(item.Content, 0, Math.Min(item.Content.Length, 128 * 1024));
-
-                        var astAnomalies = _powerShellAstScanner.AnalyzeScript(displayPath, item.FileName, scriptContent);
-                        foreach (var astAnomaly in astAnomalies)
-                        {
-                            astAnomaly.Sha256Hash = sha256;
-                            astAnomaly.Entropy = entropy;
-                            astAnomaly.ClaimedExtension = ext;
-                            astAnomaly.TelemetryLookupHash = proxyTelemetryHash;
-                            Log(consoleLogs, "AST", $"[AST-SECURITY] {astAnomaly.Title} on '{displayPath}'");
-                            fileAnomalies.Add(astAnomaly);
-                        }
-                    }
-
-                    // 5. Container / Archive Inspection
-                    if (_archiveExtractor.IsSupportedArchive(item.FileName, item.Content))
-                    {
-                        Log(consoleLogs, "ARCHIVE", $"Deep inspecting archive container: {displayPath}");
-                        var archiveAnomalies = _archiveExtractor.InspectArchive(displayPath, item.FileName, item.Content);
-                        foreach (var archAnomaly in archiveAnomalies)
-                        {
-                            archAnomaly.Sha256Hash = sha256;
-                            archAnomaly.TelemetryLookupHash = proxyTelemetryHash;
-                            Log(consoleLogs, "ALERT", $"Archive hazard in '{displayPath}': {archAnomaly.Title} ({archAnomaly.Details})");
-                            fileAnomalies.Add(archAnomaly);
-                        }
-                    }
-
-                    // 6. Threat Intelligence: VirusTotal Antivirus Scan
-                    bool isSuspiciousExt = ext is ".exe" or ".dll" or ".scr" or ".ps1" or ".bat" or ".vbs" or ".cmd" or ".jar";
-                    bool shouldQueryVt = vtActive && (
-                        fileAnomalies.Count > 0 ||
-                        isSuspiciousExt ||
-                        itemList.Count <= settings.MaxVirusTotalLookupsPerBatch ||
-                        vtLookupsCount < settings.MaxVirusTotalLookupsPerBatch
-                    );
-
-                    var vtLookupHash = !string.IsNullOrWhiteSpace(proxyTelemetryHash) ? proxyTelemetryHash : sha256;
-
-                    if (shouldQueryVt && vtLookupsCount < settings.MaxVirusTotalLookupsPerBatch)
-                    {
-                        vtLookupsCount++;
-                        Log(consoleLogs, "VIRUSTOTAL", $"Querying VirusTotal v3 for hash {vtLookupHash[..Math.Min(12, vtLookupHash.Length)]}... [{vtLookupsCount}/{settings.MaxVirusTotalLookupsPerBatch}]");
-                        vtReport = await _virusTotalService.LookupFileHashAsync(vtLookupHash, cancellationToken);
-
-                        if (vtReport.MaliciousCount > 0 || vtReport.SuspiciousCount > 0)
-                        {
-                            var severity = vtReport.MaliciousCount >= 3 ? AnomalySeverity.Critical : AnomalySeverity.High;
-                            var topVendors = vtReport.VendorDetections.Take(4).Select(kv => $"{kv.Key}: {kv.Value}");
-                            var vendorSummary = string.Join("; ", topVendors);
-                            var threatName = !string.IsNullOrWhiteSpace(vtReport.SuggestedThreatLabel) ? vtReport.SuggestedThreatLabel : "Malicious Payload";
-
-                            Log(consoleLogs, "MALWARE", $"[CRITICAL] VirusTotal flagged '{displayPath}': {vtReport.MaliciousCount}/{vtReport.TotalEngines} AV engines detected threat ({threatName})");
-
-                            fileAnomalies.Add(new FileAnomalyRecord
-                            {
-                                FilePath = displayPath,
-                                FileName = item.FileName,
-                                FileSizeBytes = item.SizeBytes,
-                                Category = "Antivirus Detection (VirusTotal)",
-                                Title = $"Flagged by {vtReport.MaliciousCount}/{vtReport.TotalEngines} Antivirus Engines",
-                                Details = $"Threat label: {threatName}. Detections include: {vendorSummary}. Community reputation score: {vtReport.Reputation}.",
-                                Severity = severity,
-                                Entropy = entropy,
-                                ClaimedExtension = ext,
-                                DetectedType = detectedType,
-                                Sha256Hash = sha256,
-                                TelemetryLookupHash = proxyTelemetryHash,
-                                VirusTotalResult = vtReport
-                            });
-                        }
-                        else if (vtReport.Status == "Clean")
-                        {
-                            Log(consoleLogs, "VIRUSTOTAL", $"[CLEAN] '{displayPath}' verified clean on VirusTotal (0/{vtReport.TotalEngines} detections).");
-                        }
-                        else if (vtReport.Status == "NotFound")
-                        {
-                            Log(consoleLogs, "VIRUSTOTAL", $"'{displayPath}' not found in VirusTotal database (novel or unsubmitted file).");
-                        }
-                        else if (vtReport.Status == "RateLimited")
-                        {
-                            Log(consoleLogs, "VIRUSTOTAL", $"[WARN] VirusTotal rate limit reached. Manual lookup link available in report.");
-                        }
-                    }
-                    else if (!vtActive)
-                    {
-                        vtReport = new VirusTotalReport
-                        {
-                            Sha256 = vtLookupHash,
-                            Status = "NotConfigured",
-                            Permalink = $"https://www.virustotal.com/gui/file/{vtLookupHash}",
-                            ErrorMessage = "VirusTotal API key not configured."
-                        };
-                    }
-
-                    // 7. Threat Intelligence: Google Safe Browsing URL Scan
-                    if (sbActive && settings.CheckEmbeddedUrlsWithSafeBrowsing)
-                    {
-                        var extractedUrls = _safeBrowsingService.ExtractUrlsFromContent(item.Content);
-                        if (extractedUrls.Count > 0)
-                        {
-                            Log(consoleLogs, "SAFEBROWSING", $"Extracted {extractedUrls.Count} URL(s) from '{displayPath}'. Checking Google Safe Browsing...");
-                            sbReport = await _safeBrowsingService.CheckUrlsAsync(extractedUrls, cancellationToken);
-
-                            if (sbReport.HasThreats)
-                            {
-                                foreach (var match in sbReport.Matches)
-                                {
-                                    Log(consoleLogs, "ALERT", $"[CRITICAL] Google Safe Browsing flagged URL in '{displayPath}': {match.Url} (Threat: {match.ThreatType})");
-                                    fileAnomalies.Add(new FileAnomalyRecord
-                                    {
-                                        FilePath = displayPath,
-                                        FileName = item.FileName,
-                                        FileSizeBytes = item.SizeBytes,
-                                        Category = "Malicious URL (Google Safe Browsing)",
-                                        Title = $"Blacklisted {match.ThreatType} Link Detected",
-                                        Details = $"URL '{match.Url}' is blacklisted by Google Safe Browsing as {match.ThreatType} ({match.PlatformType}). Potential C2 server or phishing drop site.",
-                                        Severity = AnomalySeverity.Critical,
-                                        Entropy = entropy,
-                                        ClaimedExtension = ext,
-                                        Sha256Hash = sha256,
-                                        TelemetryLookupHash = proxyTelemetryHash,
-                                        SafeBrowsingMatch = match
-                                    });
-                                }
-                            }
-                            else
-                            {
-                                Log(consoleLogs, "SAFEBROWSING", $"All {extractedUrls.Count} URL(s) in '{displayPath}' passed Google Safe Browsing.");
-                            }
-                        }
-                    }
-
-                    // 8. Challenge 2: Composite Local Risk Score & Zero-Day Threat Arbiter
-                    int localRiskScore = 0;
-                    if (fileAnomalies.Any(a => a.IsMagicByteMismatch)) localRiskScore += 40;
-                    if (fileAnomalies.Any(a => a.Category.Contains("RTLO", StringComparison.OrdinalIgnoreCase) || a.Category.Contains("Double Extension", StringComparison.OrdinalIgnoreCase))) localRiskScore += 35;
-                    if (fileAnomalies.Any(a => a.Category.Contains("AST", StringComparison.OrdinalIgnoreCase))) localRiskScore += 35;
-                    if (fileAnomalies.Any(a => a.Category.Contains("Webshell", StringComparison.OrdinalIgnoreCase) || a.Category.Contains("Polyglot", StringComparison.OrdinalIgnoreCase))) localRiskScore += 35;
-                    if (fileAnomalies.Any(a => a.Category.Contains("Entropy", StringComparison.OrdinalIgnoreCase))) localRiskScore += 25;
-                    if (fileAnomalies.Any(a => a.Category.Contains("Archive", StringComparison.OrdinalIgnoreCase))) localRiskScore += 30;
-                    if (fileAnomalies.Any(a => a.Category.Contains("Safe Browsing", StringComparison.OrdinalIgnoreCase))) localRiskScore += 50;
-                    localRiskScore = Math.Min(100, localRiskScore);
-
-                    bool isZeroDaySuspicion = false;
-                    if (vtReport?.Status == "NotFound" && (localRiskScore >= 35 || fileAnomalies.Any(a => a.Severity == AnomalySeverity.Critical)))
-                    {
-                        isZeroDaySuspicion = true;
-                        Log(consoleLogs, "ZERO-DAY", $"[ALERT] '{displayPath}' is not listed on VirusTotal (NotFound) but scored {localRiskScore}/100 local risk score. Flagged as Zero-Day Suspicion.");
-                    }
-
-                    // Determine overall file status
-                    string fileStatus = "Clean";
-                    AnomalySeverity highestSev = AnomalySeverity.Info;
-
-                    if (isZeroDaySuspicion)
-                    {
-                        fileStatus = "Novel Zero-Day Threat Suspicion";
-                        highestSev = AnomalySeverity.Critical;
-                    }
-                    else if (fileAnomalies.Any(a => a.Severity == AnomalySeverity.Critical))
-                    {
-                        fileStatus = "Malicious / Critical";
-                        highestSev = AnomalySeverity.Critical;
-                    }
-                    else if (fileAnomalies.Any(a => a.Severity == AnomalySeverity.High))
-                    {
-                        fileStatus = "High Risk";
-                        highestSev = AnomalySeverity.High;
-                    }
-                    else if (fileAnomalies.Any(a => a.Severity == AnomalySeverity.Medium))
-                    {
-                        fileStatus = "Suspicious";
-                        highestSev = AnomalySeverity.Medium;
-                    }
-                    else if (fileAnomalies.Count > 0)
-                    {
-                        fileStatus = "Anomalous";
-                        highestSev = AnomalySeverity.Low;
-                    }
-
-                    filesMetadata.Add(new FileScanMetadata
-                    {
-                        FileName = item.FileName,
-                        FilePath = displayPath,
-                        SizeBytes = item.SizeBytes,
-                        Sha256 = sha256,
-                        TelemetryLookupHash = proxyTelemetryHash,
-                        Entropy = entropy,
-                        PeakBlockEntropy = peakBlockEntropy,
-                        DetectedType = detectedType,
-                        VirusTotal = vtReport,
-                        SafeBrowsing = sbReport,
-                        AnomalyCount = fileAnomalies.Count,
-                        HighestSeverity = highestSev,
-                        Status = fileStatus,
-                        LocalRiskScore = localRiskScore,
-                        IsNovelZeroDaySuspicion = isZeroDaySuspicion
-                    });
-
-                    foreach (var record in fileAnomalies)
-                    {
-                        if (string.IsNullOrWhiteSpace(record.TelemetryLookupHash))
-                        {
-                            record.TelemetryLookupHash = proxyTelemetryHash;
-                        }
-                    }
-
-                    anomalies.AddRange(fileAnomalies);
-                }
-                catch (FileAnomalyException faEx)
-                {
-                    Log(consoleLogs, "ERROR", $"Structural anomaly exception on '{displayPath}': {faEx.Message}");
-                    anomalies.Add(new FileAnomalyRecord
-                    {
-                        FilePath = displayPath,
-                        FileName = item.FileName,
-                        FileSizeBytes = item.SizeBytes,
-                        Category = faEx.AnomalyType,
-                        Title = "Critical Structural Malformation",
-                        Details = faEx.Message,
-                        Severity = faEx.Severity,
-                        ClaimedExtension = ext,
-                        Sha256Hash = sha256,
-                        TelemetryLookupHash = proxyTelemetryHash
-                    });
-                }
-                catch (Exception ex)
-                {
-                    Log(consoleLogs, "ERROR", $"Unhandled scan error on '{displayPath}': {ex.Message}");
-                    anomalies.Add(new FileAnomalyRecord
-                    {
-                        FilePath = displayPath,
-                        FileName = item.FileName,
-                        FileSizeBytes = item.SizeBytes,
-                        Category = "Processing Error",
-                        Title = "Scan Analysis Exception",
-                        Details = ex.Message,
-                        Severity = AnomalySeverity.Low,
-                        ClaimedExtension = ext,
-                        Sha256Hash = sha256,
-                        TelemetryLookupHash = proxyTelemetryHash
-                    });
-                }
+                    ApplyThreatIntel(scan);
+                    FinalizeVerdict(scan);
+                    return Task.CompletedTask;
+                });
             }
 
-            stopwatch.Stop();
-            var report = _reportGenerator.GenerateReport(
-                anomalies,
+            foreach (var scan in scans)
+            {
+                consoleLogs.AddRange(scan.Logs);
+            }
+
+            return _reportGenerator.GenerateReport(
+                scans.SelectMany(s => s.Anomalies).ToList(),
                 consoleLogs,
-                totalFiles,
-                totalBytes,
+                scans.Count,
+                items.Sum(i => i.SizeBytes),
                 stopwatch.Elapsed.TotalMilliseconds,
-                filesMetadata);
-
-            return report;
+                scans.Where(s => s.Metadata != null).Select(s => s.Metadata!).ToList());
         }
+
+        private async Task InspectLocallyAsync(FileScan scan, bool extractUrls, CancellationToken cancellationToken)
+        {
+            // 1. Single streaming pass: hash, scan.Entropy, leading bytes and embedded PE stub search
+            StreamingScanResult streamingResult;
+            using (var stream = scan.Item.OpenRead())
+            {
+                streamingResult = await _streamingInspector.InspectStreamAsync(stream, cancellationToken);
+            }
+            scan.Sha256 = streamingResult.Sha256;
+            scan.Entropy = streamingResult.OverallEntropy;
+            scan.PeakBlockEntropy = streamingResult.PeakBlockEntropy;
+
+            scan.ProxyHash = DemoTelemetryProxy.GetProxyHash(scan.Item.FileName, scan.DisplayPath);
+            if (!string.IsNullOrWhiteSpace(scan.ProxyHash))
+            {
+                _virusTotalService.RegisterProxyMapping(scan.Sha256, scan.ProxyHash);
+                Log(scan.Logs, "DEMO-PROXY", $"Mapped demo file '{scan.DisplayPath}' (physical SHA-256: {scan.Sha256[..Math.Min(12, scan.Sha256.Length)]}...) to public telemetry hash: {scan.ProxyHash[..12]}...");
+            }
+
+            Log(scan.Logs, "INSPECT", $"{scan.DisplayPath} ({scan.Item.SizeBytes} bytes | SHA256: {scan.Sha256[..Math.Min(12, scan.Sha256.Length)]}... | Entropy: {scan.Entropy:F2}/8.00 | Peak: {scan.PeakBlockEntropy:F2})...");
+
+            // 2. Validate Magic Bytes vs File Extension (using captured header buffer)
+            var (isMagicMatch, magicType, magicDetails) = _magicByteValidator.Validate(scan.Item.FileName, streamingResult.HeaderBytes);
+            scan.DetectedType = magicType;
+            bool headerRecognised = isMagicMatch && magicType != MagicByteValidator.UnknownType;
+
+            // Assess overall entropy
+            var (isEntropyAnomalous, entropySeverity, entropyDesc) = _entropyCalculator.AssessEntropy(scan.Item.FileName, scan.Entropy);
+            if (isEntropyAnomalous)
+            {
+                Log(scan.Logs, "WARN", $"Entropy flag on '{scan.DisplayPath}': {scan.Entropy:F2}/8.00 - {entropyDesc}");
+                scan.Anomalies.Add(new FileAnomalyRecord
+                {
+                    FilePath = scan.DisplayPath,
+                    FileName = scan.Item.FileName,
+                    FileSizeBytes = scan.Item.SizeBytes,
+                    Category = "Entropy Anomaly",
+                    Title = "Unexpected Entropy Rating",
+                    Details = entropyDesc,
+                    Severity = entropySeverity,
+                    Entropy = scan.Entropy,
+                    ClaimedExtension = scan.Extension,
+                    Sha256Hash = scan.Sha256,
+                    TelemetryLookupHash = scan.ProxyHash
+                });
+            }
+
+            // Sliding window packed/encrypted section alert
+            if (streamingResult.HasSuspiciousHighEntropySection && !CompressedFormats.ExpectsHighEntropy(scan.Extension, headerRecognised))
+            {
+                Log(scan.Logs, "WARN", $"Sliding window entropy alert on '{scan.DisplayPath}': Peak {scan.PeakBlockEntropy:F2}/8.00 in 64KB chunk buffer.");
+                scan.Anomalies.Add(new FileAnomalyRecord
+                {
+                    FilePath = scan.DisplayPath,
+                    FileName = scan.Item.FileName,
+                    FileSizeBytes = scan.Item.SizeBytes,
+                    Category = "Sliding Window Entropy Anomaly",
+                    Title = "Packed / Encrypted Section Detected",
+                    Details = $"Detected concentrated high-entropy block (Peak: {scan.PeakBlockEntropy:F2}/8.00) in 64KB buffer window. Common indicator of packed crypters or encrypted binary overlays.",
+                    Severity = AnomalySeverity.High,
+                    Entropy = scan.Entropy,
+                    ClaimedExtension = scan.Extension,
+                    Sha256Hash = scan.Sha256,
+                    TelemetryLookupHash = scan.ProxyHash
+                });
+            }
+
+            if (!isMagicMatch)
+            {
+                var severity = scan.DetectedType.Contains("PE Executable") || scan.DetectedType.Contains("ELF Binary")
+                    ? AnomalySeverity.Critical
+                    : AnomalySeverity.High;
+
+                Log(scan.Logs, "ALERT", $"Magic byte mismatch on '{scan.DisplayPath}': Declared '{scan.Extension}' vs Detected '{scan.DetectedType}'");
+
+                scan.Anomalies.Add(new FileAnomalyRecord
+                {
+                    FilePath = scan.DisplayPath,
+                    FileName = scan.Item.FileName,
+                    FileSizeBytes = scan.Item.SizeBytes,
+                    Category = "Header / Extension Mismatch",
+                    Title = "Spoofed File Extension / Masqueraded Header",
+                    Details = magicDetails,
+                    Severity = severity,
+                    Entropy = scan.Entropy,
+                    ClaimedExtension = scan.Extension,
+                    DetectedType = scan.DetectedType,
+                    IsMagicByteMismatch = true,
+                    Sha256Hash = scan.Sha256,
+                    TelemetryLookupHash = scan.ProxyHash
+                });
+            }
+
+            // 3. Scan for Suspicious Heuristic Signatures (RTLO, double extension, polyglot stubs, webshells)
+            var signatureAnomalies = _signatureManager.ScanForSignatures(scan.DisplayPath, scan.Item.FileName, streamingResult.HeaderBytes, scan.Item.SizeBytes, streamingResult.DosStubOffset, scan.Entropy);
+            foreach (var sigAnomaly in signatureAnomalies)
+            {
+                sigAnomaly.Sha256Hash = scan.Sha256;
+                sigAnomaly.TelemetryLookupHash = scan.ProxyHash;
+                Log(scan.Logs, "ALERT", $"Signature anomaly on '{scan.DisplayPath}': {sigAnomaly.Title}");
+                scan.Anomalies.Add(sigAnomaly);
+            }
+
+            // 4. Abstract Syntax Tree (AST) PowerShell Obfuscation Inspection
+            if (_powerShellAstScanner.IsPowerShellTarget(scan.Item.FileName, streamingResult.TextSnippet))
+            {
+                var astAnomalies = _powerShellAstScanner.AnalyzeScript(scan.DisplayPath, scan.Item.FileName, streamingResult.TextSnippet);
+                foreach (var astAnomaly in astAnomalies)
+                {
+                    astAnomaly.Sha256Hash = scan.Sha256;
+                    astAnomaly.Entropy = scan.Entropy;
+                    astAnomaly.ClaimedExtension = scan.Extension;
+                    astAnomaly.TelemetryLookupHash = scan.ProxyHash;
+                    Log(scan.Logs, "AST", $"[AST-SECURITY] {astAnomaly.Title} on '{scan.DisplayPath}'");
+                    scan.Anomalies.Add(astAnomaly);
+                }
+            }
+
+            // 5. Container / Archive Inspection
+            if (_archiveExtractor.IsSupportedArchive(scan.Item.FileName, streamingResult.HeaderBytes))
+            {
+                Log(scan.Logs, "ARCHIVE", $"Deep inspecting archive container: {scan.DisplayPath}");
+                using var archiveStream = scan.Item.OpenRead();
+                var archiveAnomalies = _archiveExtractor.InspectArchive(scan.DisplayPath, scan.Item.FileName, archiveStream);
+                foreach (var archAnomaly in archiveAnomalies)
+                {
+                    archAnomaly.Sha256Hash = scan.Sha256;
+                    archAnomaly.TelemetryLookupHash = scan.ProxyHash;
+                    Log(scan.Logs, "ALERT", $"Archive hazard in '{scan.DisplayPath}': {archAnomaly.Title} ({archAnomaly.Details})");
+                    scan.Anomalies.Add(archAnomaly);
+                }
+            }
+
+            if (extractUrls)
+            {
+                scan.Urls = _safeBrowsingService.ExtractUrlsFromContent(streamingResult.HeaderBytes);
+            }
+        }
+
+        /// <summary>
+        /// Looks up the most suspicious files first. Files without findings are only looked up when the whole scan fits the lookup limit.
+        /// </summary>
+        private async Task QueryVirusTotalAsync(List<FileScan> scans, bool vtActive, int maxLookups, int totalFilesInScan, CancellationToken cancellationToken)
+        {
+            if (!vtActive)
+            {
+                foreach (var scan in scans)
+                {
+                    scan.VirusTotal = new VirusTotalReport
+                    {
+                        Sha256 = scan.LookupHash,
+                        Status = "NotConfigured",
+                        Permalink = $"https://www.virustotal.com/gui/file/{scan.LookupHash}",
+                        ErrorMessage = "VirusTotal API key not configured."
+                    };
+                }
+                return;
+            }
+
+            bool scanFitsLimit = totalFilesInScan <= maxLookups;
+            var candidates = scans
+                .Where(s => scanFitsLimit || s.Anomalies.Count > 0 || HighRiskExtensions.Contains(s.Extension))
+                .OrderByDescending(s => s.Anomalies.Count == 0 ? -1 : (int)s.Anomalies.Max(a => a.Severity))
+                .GroupBy(s => s.LookupHash) // Identical files share one lookup
+                .Take(maxLookups);
+
+            var options = new ParallelOptions { MaxDegreeOfParallelism = MaxConcurrentLookups, CancellationToken = cancellationToken };
+            await Parallel.ForEachAsync(candidates, options, async (group, token) =>
+            {
+                var report = await _virusTotalService.LookupFileHashAsync(group.Key, token);
+                foreach (var scan in group)
+                {
+                    scan.VirusTotal = report;
+                    Log(scan.Logs, "VIRUSTOTAL", $"Queried VirusTotal v3 for hash {Shorten(group.Key)}...");
+                }
+            });
+        }
+
+        /// <summary>
+        /// Checks the URLs of all files together instead of sending one request per file.
+        /// </summary>
+        private async Task QuerySafeBrowsingAsync(List<FileScan> scans, CancellationToken cancellationToken)
+        {
+            var withUrls = scans.Where(s => s.Urls.Count > 0).ToList();
+            if (withUrls.Count == 0) return;
+
+            var batch = await _safeBrowsingService.CheckUrlsAsync(withUrls.SelectMany(s => s.Urls), cancellationToken);
+            var matchesByUrl = batch.Matches.ToLookup(m => m.Url, StringComparer.OrdinalIgnoreCase);
+
+            foreach (var scan in withUrls)
+            {
+                scan.SafeBrowsing = new SafeBrowsingReport
+                {
+                    // Unverified URLs must not be shown as checked and clean
+                    UrlsChecked = batch.ErrorMessage == null ? scan.Urls : new List<string>(),
+                    Matches = scan.Urls.SelectMany(url => matchesByUrl[url]).ToList(),
+                    ErrorMessage = batch.ErrorMessage
+                };
+            }
+        }
+
+        private static void ApplyThreatIntel(FileScan scan)
+        {
+            if (scan.VirusTotal != null)
+            {
+                if (scan.VirusTotal.MaliciousCount > 0 || scan.VirusTotal.SuspiciousCount > 0)
+                {
+                    var severity = scan.VirusTotal.MaliciousCount >= 3 ? AnomalySeverity.Critical : AnomalySeverity.High;
+                    var topVendors = scan.VirusTotal.VendorDetections.Take(4).Select(kv => $"{kv.Key}: {kv.Value}");
+                    var vendorSummary = string.Join("; ", topVendors);
+                    var threatName = !string.IsNullOrWhiteSpace(scan.VirusTotal.SuggestedThreatLabel) ? scan.VirusTotal.SuggestedThreatLabel : "Malicious Payload";
+
+                    Log(scan.Logs, "MALWARE", $"[CRITICAL] VirusTotal flagged '{scan.DisplayPath}': {scan.VirusTotal.MaliciousCount}/{scan.VirusTotal.TotalEngines} AV engines detected threat ({threatName})");
+
+                    scan.Anomalies.Add(new FileAnomalyRecord
+                    {
+                        FilePath = scan.DisplayPath,
+                        FileName = scan.Item.FileName,
+                        FileSizeBytes = scan.Item.SizeBytes,
+                        Category = "Antivirus Detection (VirusTotal)",
+                        Title = $"Flagged by {scan.VirusTotal.MaliciousCount}/{scan.VirusTotal.TotalEngines} Antivirus Engines",
+                        Details = $"Threat label: {threatName}. Detections include: {vendorSummary}. Community reputation score: {scan.VirusTotal.Reputation}.",
+                        Severity = severity,
+                        Entropy = scan.Entropy,
+                        ClaimedExtension = scan.Extension,
+                        DetectedType = scan.DetectedType,
+                        Sha256Hash = scan.Sha256,
+                        TelemetryLookupHash = scan.ProxyHash,
+                        VirusTotalResult = scan.VirusTotal
+                    });
+                }
+                else if (scan.VirusTotal.Status == "Clean")
+                {
+                    Log(scan.Logs, "VIRUSTOTAL", $"[CLEAN] '{scan.DisplayPath}' verified clean on VirusTotal (0/{scan.VirusTotal.TotalEngines} detections).");
+                }
+                else if (scan.VirusTotal.Status == "NotFound")
+                {
+                    Log(scan.Logs, "VIRUSTOTAL", $"'{scan.DisplayPath}' not found in VirusTotal database (novel or unsubmitted file).");
+                }
+                else if (scan.VirusTotal.Status == "RateLimited")
+                {
+                    Log(scan.Logs, "VIRUSTOTAL", $"[WARN] VirusTotal rate limit reached. Manual lookup link available in report.");
+                }
+            }
+
+            if (scan.SafeBrowsing == null) return;
+
+            if (scan.SafeBrowsing.ErrorMessage != null)
+            {
+                Log(scan.Logs, "SAFEBROWSING", $"[WARN] URLs in '{scan.DisplayPath}' could not be checked: {scan.SafeBrowsing.ErrorMessage}");
+            }
+
+            foreach (var match in scan.SafeBrowsing.Matches)
+            {
+                Log(scan.Logs, "ALERT", $"[CRITICAL] Google Safe Browsing flagged URL in '{scan.DisplayPath}': {match.Url} (Threat: {match.ThreatType})");
+                scan.Anomalies.Add(new FileAnomalyRecord
+                {
+                    FilePath = scan.DisplayPath,
+                    FileName = scan.Item.FileName,
+                    FileSizeBytes = scan.Item.SizeBytes,
+                    Category = "Malicious URL (Google Safe Browsing)",
+                    Title = $"Blacklisted {match.ThreatType} Link Detected",
+                    Details = $"URL '{match.Url}' is blacklisted by Google Safe Browsing as {match.ThreatType} ({match.PlatformType}). Potential C2 server or phishing drop site.",
+                    Severity = AnomalySeverity.Critical,
+                    Entropy = scan.Entropy,
+                    ClaimedExtension = scan.Extension,
+                    Sha256Hash = scan.Sha256,
+                    TelemetryLookupHash = scan.ProxyHash,
+                    SafeBrowsingMatch = match
+                });
+            }
+        }
+
+        private static void FinalizeVerdict(FileScan scan)
+        {
+            // Composite Local Risk Score & Zero-Day Threat Arbiter
+            int localRiskScore = 0;
+            if (scan.Anomalies.Any(a => a.IsMagicByteMismatch)) localRiskScore += 40;
+            if (scan.Anomalies.Any(a => a.Category.Contains("RTLO", StringComparison.OrdinalIgnoreCase) || a.Category.Contains("Double Extension", StringComparison.OrdinalIgnoreCase))) localRiskScore += 35;
+            if (scan.Anomalies.Any(a => a.Category.Contains("AST", StringComparison.OrdinalIgnoreCase))) localRiskScore += 35;
+            if (scan.Anomalies.Any(a => a.Category.Contains("Webshell", StringComparison.OrdinalIgnoreCase) || a.Category.Contains("Polyglot", StringComparison.OrdinalIgnoreCase))) localRiskScore += 35;
+            if (scan.Anomalies.Any(a => a.Category.Contains("Entropy", StringComparison.OrdinalIgnoreCase))) localRiskScore += 25;
+            if (scan.Anomalies.Any(a => a.Category.Contains("Archive", StringComparison.OrdinalIgnoreCase))) localRiskScore += 30;
+            if (scan.Anomalies.Any(a => a.Category.Contains("Safe Browsing", StringComparison.OrdinalIgnoreCase))) localRiskScore += 50;
+            localRiskScore = Math.Min(100, localRiskScore);
+
+            bool isZeroDaySuspicion = false;
+            if (scan.VirusTotal?.Status == "NotFound" && (localRiskScore >= 35 || scan.Anomalies.Any(a => a.Severity == AnomalySeverity.Critical)))
+            {
+                isZeroDaySuspicion = true;
+                Log(scan.Logs, "ZERO-DAY", $"[ALERT] '{scan.DisplayPath}' is not listed on VirusTotal (NotFound) but scored {localRiskScore}/100 local risk score. Flagged as Zero-Day Suspicion.");
+            }
+
+            // Determine overall file status
+            string fileStatus = "Clean";
+            AnomalySeverity highestSev = AnomalySeverity.Info;
+
+            if (isZeroDaySuspicion)
+            {
+                fileStatus = "Novel Zero-Day Threat Suspicion";
+                highestSev = AnomalySeverity.Critical;
+            }
+            else if (scan.Anomalies.Any(a => a.Severity == AnomalySeverity.Critical))
+            {
+                fileStatus = "Malicious / Critical";
+                highestSev = AnomalySeverity.Critical;
+            }
+            else if (scan.Anomalies.Any(a => a.Severity == AnomalySeverity.High))
+            {
+                fileStatus = "High Risk";
+                highestSev = AnomalySeverity.High;
+            }
+            else if (scan.Anomalies.Any(a => a.Severity == AnomalySeverity.Medium))
+            {
+                fileStatus = "Suspicious";
+                highestSev = AnomalySeverity.Medium;
+            }
+            else if (scan.Anomalies.Count > 0)
+            {
+                fileStatus = "Anomalous";
+                highestSev = AnomalySeverity.Low;
+            }
+
+            scan.Metadata = new FileScanMetadata
+            {
+                FileName = scan.Item.FileName,
+                FilePath = scan.DisplayPath,
+                SizeBytes = scan.Item.SizeBytes,
+                Sha256 = scan.Sha256,
+                TelemetryLookupHash = scan.ProxyHash,
+                Entropy = scan.Entropy,
+                PeakBlockEntropy = scan.PeakBlockEntropy,
+                DetectedType = scan.DetectedType,
+                VirusTotal = scan.VirusTotal,
+                SafeBrowsing = scan.SafeBrowsing,
+                AnomalyCount = scan.Anomalies.Count,
+                HighestSeverity = highestSev,
+                Status = fileStatus,
+                LocalRiskScore = localRiskScore,
+                IsNovelZeroDaySuspicion = isZeroDaySuspicion
+            };
+
+            foreach (var record in scan.Anomalies)
+            {
+                if (string.IsNullOrWhiteSpace(record.TelemetryLookupHash))
+                {
+                    record.TelemetryLookupHash = scan.ProxyHash;
+                }
+            }
+        }
+
+        /// <summary>
+        /// Keeps one unreadable or malformed file from ending the scan: the failure is reported as a finding on that file.
+        /// </summary>
+        private static async Task RunGuardedAsync(FileScan scan, Func<Task> step)
+        {
+            try
+            {
+                await step();
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                scan.Failed = true;
+                var structural = ex as FileAnomalyException;
+                Log(scan.Logs, "ERROR", structural != null
+                    ? $"Structural anomaly exception on '{scan.DisplayPath}': {ex.Message}"
+                    : $"Unhandled scan error on '{scan.DisplayPath}': {ex.Message}");
+                scan.Anomalies.Add(new FileAnomalyRecord
+                {
+                    FilePath = scan.DisplayPath,
+                    FileName = scan.Item.FileName,
+                    FileSizeBytes = scan.Item.SizeBytes,
+                    Category = structural?.AnomalyType ?? "Processing Error",
+                    Title = structural != null ? "Critical Structural Malformation" : "Scan Analysis Exception",
+                    Details = ex.Message,
+                    Severity = structural?.Severity ?? AnomalySeverity.Low,
+                    ClaimedExtension = scan.Extension,
+                    Sha256Hash = scan.Sha256,
+                    TelemetryLookupHash = scan.ProxyHash
+                });
+            }
+        }
+
+        private static string Shorten(string hash) => hash[..Math.Min(12, hash.Length)];
 
         private static void Log(List<string> logs, string tag, string message)
         {
             var timestamp = DateTime.UtcNow.ToString("HH:mm:ss.fff");
             logs.Add($"[{timestamp}] [{tag}] {message}");
+        }
+
+        /// <summary>Working state of one file while it moves through the scan phases.</summary>
+        private sealed class FileScan
+        {
+            public FileScan(FileScanItem item)
+            {
+                Item = item;
+                DisplayPath = string.IsNullOrWhiteSpace(item.RelativePath) ? item.FileName : item.RelativePath;
+                Extension = Path.GetExtension(item.FileName).ToLowerInvariant();
+            }
+
+            public FileScanItem Item { get; }
+            public string DisplayPath { get; }
+            public string Extension { get; }
+            public List<string> Logs { get; } = new();
+            public List<FileAnomalyRecord> Anomalies { get; } = new();
+            public List<string> Urls { get; set; } = new();
+            public string Sha256 { get; set; } = string.Empty;
+            public string? ProxyHash { get; set; }
+            public string LookupHash => !string.IsNullOrWhiteSpace(ProxyHash) ? ProxyHash : Sha256;
+            public double Entropy { get; set; }
+            public double PeakBlockEntropy { get; set; }
+            public string DetectedType { get; set; } = "Unknown";
+            public VirusTotalReport? VirusTotal { get; set; }
+            public SafeBrowsingReport? SafeBrowsing { get; set; }
+            public FileScanMetadata? Metadata { get; set; }
+            public bool Failed { get; set; }
         }
     }
 }

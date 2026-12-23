@@ -9,6 +9,8 @@ namespace FileAnomalyScanner.Services
 {
     public class MagicByteValidator : IMagicByteValidator
     {
+        public const string UnknownType = "Generic Binary / Unindexed Signature";
+
         private class SignatureEntry
         {
             public string FileType { get; set; } = string.Empty;
@@ -25,7 +27,7 @@ namespace FileAnomalyScanner.Services
                 FileType = "Windows PE Executable / DLL",
                 MagicBytes = new byte[] { 0x4D, 0x5A },
                 Offset = 0,
-                ValidExtensions = new[] { ".exe", ".dll", ".sys", ".scr", ".cpl", ".ocx" },
+                ValidExtensions = new[] { ".exe", ".dll", ".sys", ".scr", ".cpl", ".ocx", ".com", ".drv", ".mui", ".efi", ".ax", ".acm", ".winmd", ".pyd", ".node" },
                 IsExecutableOrBinary = true
             },
             new SignatureEntry
@@ -57,7 +59,7 @@ namespace FileAnomalyScanner.Services
                 FileType = "JPEG Image",
                 MagicBytes = new byte[] { 0xFF, 0xD8, 0xFF },
                 Offset = 0,
-                ValidExtensions = new[] { ".jpg", ".jpeg", ".jpe" },
+                ValidExtensions = new[] { ".jpg", ".jpeg", ".jpe", ".jfif" },
                 IsExecutableOrBinary = false
             },
             new SignatureEntry
@@ -73,7 +75,7 @@ namespace FileAnomalyScanner.Services
                 FileType = "ZIP Archive / OpenXML Document",
                 MagicBytes = new byte[] { 0x50, 0x4B, 0x03, 0x04 },
                 Offset = 0,
-                ValidExtensions = new[] { ".zip", ".docx", ".xlsx", ".pptx", ".jar", ".apk", ".nupkg" },
+                ValidExtensions = new[] { ".zip", ".docx", ".xlsx", ".pptx", ".docm", ".xlsm", ".pptm", ".dotx", ".xltx", ".potx", ".odt", ".ods", ".odp", ".epub", ".jar", ".war", ".aar", ".apk", ".nupkg", ".vsix", ".xpi", ".whl", ".appx", ".msix" },
                 IsExecutableOrBinary = false
             },
             new SignatureEntry
@@ -113,7 +115,7 @@ namespace FileAnomalyScanner.Services
                 FileType = "Shell Script (Shebang)",
                 MagicBytes = new byte[] { 0x23, 0x21 },
                 Offset = 0,
-                ValidExtensions = new[] { ".sh", ".bash", ".zsh", ".py", ".pl", ".rb", "" },
+                ValidExtensions = new[] { ".sh", ".bash", ".zsh", ".py", ".pl", ".rb", ".js", ".mjs", ".cjs", ".ts", ".php", ".ps1", ".lua", "" },
                 IsExecutableOrBinary = false
             }
         };
@@ -180,7 +182,7 @@ namespace FileAnomalyScanner.Services
                 return (true, "Plain Text / Source Code", "File content conforms to plain text encoding.");
             }
 
-            return (true, "Generic Binary / Unindexed Signature",
+            return (true, UnknownType,
                 $"No conflicting signature identified for extension '{extension}'.");
         }
 

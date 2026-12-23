@@ -97,115 +97,174 @@ export async function testSafeBrowsingKey(apiKey = null) {
   return await res.json();
 }
 
+// Batches are limited by size as well as count, so a folder of large files never builds an oversized request
+const MAX_BATCH_FILES = 100;
+const MAX_BATCH_BYTES = 32 * 1024 * 1024;
+const MAX_FILE_BYTES = 2 * 1024 * 1024 * 1024; // Keep below DesktopHost.MaxScanRequestBytes
+const PARALLEL_REQUESTS = 3;
+
+function createBatches(fileItems) {
+  const batches = [];
+  let current = [];
+  let currentBytes = 0;
+
+  for (const item of fileItems) {
+    const isFull = current.length >= MAX_BATCH_FILES || currentBytes + item.file.size > MAX_BATCH_BYTES;
+    if (current.length > 0 && isFull) {
+      batches.push(current);
+      current = [];
+      currentBytes = 0;
+    }
+    current.push(item);
+    currentBytes += item.file.size;
+  }
+  if (current.length > 0) batches.push(current);
+  return batches;
+}
+
+async function postBatch(items, totalFiles, signal) {
+  const formData = new FormData();
+  formData.append('totalFiles', String(totalFiles));
+  for (const item of items) {
+    formData.append('files', item.file, item.file.name);
+    formData.append('paths', item.relativePath);
+  }
+
+  const response = await fetch(`${API_UPLOAD}/scan`, { method: 'POST', body: formData, signal });
+  if (!response.ok) {
+    const errText = await response.text();
+    let message = `Server error HTTP ${response.status}`;
+    try {
+      message = JSON.parse(errText).errorMessage || message;
+    } catch {
+      if (errText) message = errText;
+    }
+    throw new Error(message);
+  }
+  return await response.json();
+}
+
+function skippedResult(item, reason) {
+  return {
+    anomalies: [],
+    files: [{
+      fileName: item.file.name,
+      filePath: item.relativePath,
+      sizeBytes: item.file.size,
+      status: 'Not Scanned',
+      skippedReason: reason,
+      anomalyCount: 0
+    }],
+    consoleLogs: [`[SKIPPED] [WARN] '${item.relativePath}' was not scanned: ${reason}`]
+  };
+}
+
 /**
- * Uploads a list of files with their relative paths to the backend for scanning.
- *
- * @param {Array<{ file: File, relativePath: string }>} fileItems
- * @param {Function} onProgress Callback for tracking batch progress
- * @returns {Promise<any>} Complete ScanReportDto
+ * Scans a batch. If it fails, the batch is halved until the file causing the failure is isolated,
+ * so one locked or deleted file does not cost the results of all the others.
  */
-export async function uploadAndScanFiles(fileItems, onProgress = null) {
-  if (!fileItems || fileItems.length === 0) {
-    throw new Error('No files provided for scanning.');
+async function scanBatch(items, totalFiles, signal) {
+  if (items.length === 1 && items[0].file.size > MAX_FILE_BYTES) {
+    return [skippedResult(items[0], 'larger than the 2 GB limit per file.')];
   }
 
-  const BATCH_SIZE = 50;
-  const totalBatches = Math.ceil(fileItems.length / BATCH_SIZE);
-
-  let aggregatedAnomalies = [];
-  let aggregatedFiles = [];
-  let aggregatedLogs = [];
-  let totalFilesScanned = 0;
-  let totalBytesScanned = 0;
-  let totalDurationMs = 0;
-  let vtFlaggedCount = 0;
-  let sbThreatCount = 0;
-
-  for (let batchIndex = 0; batchIndex < totalBatches; batchIndex++) {
-    const start = batchIndex * BATCH_SIZE;
-    const end = Math.min(start + BATCH_SIZE, fileItems.length);
-    const chunk = fileItems.slice(start, end);
-
-    if (onProgress) {
-      onProgress({
-        currentBatch: batchIndex + 1,
-        totalBatches,
-        processedFiles: start,
-        totalFiles: fileItems.length,
-        status: `Processing batch ${batchIndex + 1}/${totalBatches} (${chunk.length} files)...`
-      });
+  try {
+    return [await postBatch(items, totalFiles, signal)];
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    if (!(await checkBackendHealth())) {
+      throw new Error('The scan engine stopped responding.');
     }
-
-    const formData = new FormData();
-    for (const item of chunk) {
-      formData.append('files', item.file, item.file.name);
-      formData.append('paths', item.relativePath);
+    if (items.length === 1) {
+      return [skippedResult(items[0], 'the file could not be read (locked, moved or changed).')];
     }
-
-    const response = await fetch(`${API_UPLOAD}/scan`, {
-      method: 'POST',
-      body: formData
-    });
-
-    if (!response.ok) {
-      const errText = await response.text();
-      let errorMsg = `Server error HTTP ${response.status}`;
-      try {
-        const parsed = JSON.parse(errText);
-        if (parsed.errorMessage) errorMsg = parsed.errorMessage;
-      } catch {
-        if (errText) errorMsg = errText;
-      }
-      throw new Error(errorMsg);
-    }
-
-    const batchReport = await response.json();
-
-    if (batchReport.anomalies) {
-      aggregatedAnomalies.push(...batchReport.anomalies);
-    }
-    if (batchReport.files) {
-      aggregatedFiles.push(...batchReport.files);
-    }
-    if (batchReport.consoleLogs) {
-      aggregatedLogs.push(...batchReport.consoleLogs);
-    }
-    if (batchReport.summary) {
-      totalFilesScanned += batchReport.summary.totalFilesScanned || chunk.length;
-      totalBytesScanned += batchReport.summary.totalBytesScanned || 0;
-      totalDurationMs += batchReport.summary.durationMs || 0;
-      vtFlaggedCount += batchReport.summary.virusTotalFlaggedCount || 0;
-      sbThreatCount += batchReport.summary.safeBrowsingThreatCount || 0;
-    }
+    const middle = Math.ceil(items.length / 2);
+    const firstHalf = await scanBatch(items.slice(0, middle), totalFiles, signal);
+    const secondHalf = await scanBatch(items.slice(middle), totalFiles, signal);
+    return [...firstHalf, ...secondHalf];
   }
+}
 
-  // Calculate severity counts
-  const criticalCount = aggregatedAnomalies.filter((a) => a.severity === 4).length;
-  const highCount = aggregatedAnomalies.filter((a) => a.severity === 3).length;
-  const mediumCount = aggregatedAnomalies.filter((a) => a.severity === 2).length;
-  const lowCount = aggregatedAnomalies.filter((a) => a.severity === 1).length;
-  const infoCount = aggregatedAnomalies.filter((a) => a.severity === 0).length;
+function buildReport(resultsByBatch, startedAt) {
+  const results = resultsByBatch.filter(Boolean).flat();
+  const anomalies = results.flatMap((r) => r.anomalies || []);
+  const files = results.flatMap((r) => r.files || []);
+  const countSeverity = (severity) => anomalies.filter((a) => a.severity === severity).length;
+  const sumSummary = (key) => results.reduce((total, r) => total + (r.summary?.[key] || 0), 0);
 
   return {
     success: true,
     summary: {
-      totalFilesScanned,
-      totalBytesScanned,
-      totalAnomaliesFound: aggregatedAnomalies.length,
-      criticalCount,
-      highCount,
-      mediumCount,
-      lowCount,
-      infoCount,
-      virusTotalFlaggedCount: vtFlaggedCount,
-      safeBrowsingThreatCount: sbThreatCount,
-      durationMs: totalDurationMs,
+      totalFilesScanned: sumSummary('totalFilesScanned'),
+      totalBytesScanned: sumSummary('totalBytesScanned'),
+      skippedFilesCount: files.filter((f) => f.skippedReason).length,
+      totalAnomaliesFound: anomalies.length,
+      criticalCount: countSeverity(4),
+      highCount: countSeverity(3),
+      mediumCount: countSeverity(2),
+      lowCount: countSeverity(1),
+      infoCount: countSeverity(0),
+      virusTotalFlaggedCount: sumSummary('virusTotalFlaggedCount'),
+      safeBrowsingThreatCount: sumSummary('safeBrowsingThreatCount'),
+      novelZeroDayThreatCount: sumSummary('novelZeroDayThreatCount'),
+      durationMs: Math.round(performance.now() - startedAt),
       scanCompletedAt: new Date().toISOString()
     },
-    anomalies: aggregatedAnomalies,
-    files: aggregatedFiles,
-    consoleLogs: aggregatedLogs
+    anomalies,
+    files
   };
+}
+
+// Every batch repeats these lines; the UI logs one start and one final summary itself
+const isBatchBoilerplate = (line) => /\[(INITIALIZE|THREAT INTEL|REPORT)\]/.test(line);
+
+/**
+ * Uploads files with their relative paths to the backend and scans several batches at the same time.
+ *
+ * @param {Array<{ file: File, relativePath: string }>} fileItems
+ * @param {object} options
+ * @param {AbortSignal} [options.signal] Cancels the scan; results so far are still returned
+ * @param {(progress: { processedFiles: number, totalFiles: number, logs: string[], getReport: () => any }) => void} [options.onProgress]
+ * @returns {Promise<any>} Report, with `cancelled` or `error` set when the scan ended early
+ */
+export async function uploadAndScanFiles(fileItems, { signal, onProgress } = {}) {
+  if (!fileItems || fileItems.length === 0) {
+    throw new Error('No files provided for scanning.');
+  }
+
+  const startedAt = performance.now();
+  const batches = createBatches(fileItems);
+  const resultsByBatch = new Array(batches.length); // Indexed by batch, so results keep the folder order
+  let nextBatch = 0;
+  let processedFiles = 0;
+  let failure = null;
+
+  const worker = async () => {
+    while (nextBatch < batches.length && !failure && !signal?.aborted) {
+      const index = nextBatch++;
+      try {
+        const results = await scanBatch(batches[index], fileItems.length, signal);
+        const logs = results.flatMap((r) => r.consoleLogs || []).filter((line) => !isBatchBoilerplate(line));
+        for (const result of results) delete result.consoleLogs; // Already handed to the console
+        resultsByBatch[index] = results;
+        processedFiles += batches[index].length;
+        onProgress?.({
+          processedFiles,
+          totalFiles: fileItems.length,
+          logs,
+          getReport: () => buildReport(resultsByBatch, startedAt)
+        });
+      } catch (err) {
+        if (!signal?.aborted) failure = failure || err;
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: PARALLEL_REQUESTS }, worker));
+
+  const report = buildReport(resultsByBatch, startedAt);
+  if (signal?.aborted) report.cancelled = true;
+  if (failure) report.error = failure.message;
+  return report;
 }
 
 /**

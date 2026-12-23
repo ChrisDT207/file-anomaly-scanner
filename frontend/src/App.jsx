@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import './App.css';
 import appLogo from './assets/app_logo.png';
 import FolderUploadSection from './components/FolderUploadSection';
@@ -7,6 +7,10 @@ import ConsoleDashboard from './components/ConsoleDashboard';
 import AnomalyTable from './components/AnomalyTable';
 import SecuritySettingsModal from './components/SecuritySettingsModal';
 import { checkBackendHealth, uploadAndScanFiles, fetchSecuritySettings } from './utils/apiService';
+
+// Older console lines are dropped so long scans do not slow the window down
+const MAX_LOG_LINES = 1000;
+const LIVE_RESULTS_INTERVAL_MS = 1000;
 
 export default function App() {
   const [folderPath, setFolderPath] = useState('');
@@ -17,6 +21,8 @@ export default function App() {
   ]);
   const [report, setReport] = useState(null);
   const [isScanning, setIsScanning] = useState(false);
+  const [scanProgress, setScanProgress] = useState(null);
+  const scanAbortRef = useRef(null);
   const [backendOnline, setBackendOnline] = useState(null);
   const [securitySettings, setSecuritySettings] = useState(null);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
@@ -51,7 +57,7 @@ export default function App() {
 
   const addLog = useCallback((message) => {
     const timestamp = new Date().toLocaleTimeString();
-    setLogs((prev) => [...prev, `[${timestamp}] ${message}`]);
+    setLogs((prev) => [...prev, `[${timestamp}] ${message}`].slice(-MAX_LOG_LINES));
   }, []);
 
   const loadSettings = useCallback(async () => {
@@ -90,10 +96,10 @@ export default function App() {
     verifyBackend();
   }, [addLog, loadSettings]);
 
-  const handleFilesDiscovered = (discoveredFolderName, discoveredFiles) => {
+  const handleFilesDiscovered = useCallback((discoveredFolderName, discoveredFiles) => {
     setFolderPath(discoveredFolderName);
     setFileItems(discoveredFiles);
-  };
+  }, []);
 
   const handleClear = () => {
     setFolderPath('');
@@ -112,24 +118,48 @@ export default function App() {
       return;
     }
 
+    const abortController = new AbortController();
+    scanAbortRef.current = abortController;
     setIsScanning(true);
+    setReport(null);
+    setScanProgress({ processedFiles: 0, totalFiles: fileItems.length });
     addLog(`[SCAN] [START] Initiating anomaly & virus scan for ${fileItems.length} file(s)...`);
 
     try {
-      const scanReport = await uploadAndScanFiles(fileItems, (progress) => {
-        addLog(`[PROGRESS] ${progress.status}`);
+      let lastLiveUpdate = performance.now();
+      const scanReport = await uploadAndScanFiles(fileItems, {
+        signal: abortController.signal,
+        onProgress: ({ processedFiles, totalFiles, logs: newLogs, getReport }) => {
+          setScanProgress({ processedFiles, totalFiles });
+          setLogs((prev) => [...prev, ...newLogs].slice(-MAX_LOG_LINES));
+
+          const now = performance.now();
+          if (now - lastLiveUpdate >= LIVE_RESULTS_INTERVAL_MS) {
+            lastLiveUpdate = now;
+            setReport(getReport());
+          }
+        }
       });
 
       setReport(scanReport);
 
-      if (scanReport.consoleLogs && scanReport.consoleLogs.length > 0) {
-        setLogs((prev) => [...prev, ...scanReport.consoleLogs]);
+      const { summary } = scanReport;
+      if (summary.skippedFilesCount > 0) {
+        addLog(`[SCAN] [WARN] ${summary.skippedFilesCount} file(s) could not be scanned. They are listed as "Not Scanned" under All Scanned Files.`);
       }
-
-      addLog(`[SCAN] [COMPLETE] Processed ${scanReport.summary.totalFilesScanned} files. Found ${scanReport.summary.totalAnomaliesFound} total findings (VT detections: ${scanReport.summary.virusTotalFlaggedCount || 0}, Safe Browsing: ${scanReport.summary.safeBrowsingThreatCount || 0}).`);
+      const totals = `${summary.totalFilesScanned} of ${fileItems.length} files in ${(summary.durationMs / 1000).toFixed(1)} s. Found ${summary.totalAnomaliesFound} total findings (VT detections: ${summary.virusTotalFlaggedCount}, Safe Browsing: ${summary.safeBrowsingThreatCount}).`;
+      if (scanReport.error) {
+        addLog(`[SCAN] [ERROR] Scan stopped early: ${scanReport.error} Kept results for ${totals}`);
+      } else if (scanReport.cancelled) {
+        addLog(`[SCAN] [WARN] Scan cancelled. Kept results for ${totals}`);
+      } else {
+        addLog(`[SCAN] [COMPLETE] Processed ${totals}`);
+      }
     } catch (err) {
       addLog(`[SCAN] [ERROR] Scan failed: ${err.message}`);
     } finally {
+      scanAbortRef.current = null;
+      setScanProgress(null);
       setIsScanning(false);
     }
   };
@@ -303,7 +333,9 @@ export default function App() {
         setFileItems={setFileItems}
         onStartScan={handleStartScan}
         onClear={handleClear}
+        onCancelScan={() => scanAbortRef.current?.abort()}
         isScanning={isScanning}
+        progress={scanProgress}
         addLog={addLog}
       />
 

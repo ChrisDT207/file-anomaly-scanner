@@ -12,19 +12,25 @@ namespace FileAnomalyScanner.Services
     public class StreamingFileInspector : IStreamingFileInspector
     {
         private const int ChunkSize = 64 * 1024; // 64 KB rented buffer
-        private const int HeaderCaptureSize = 16 * 1024; // 16 KB header capture for magic bytes & PE stubs
+        private const int HeaderCaptureSize = 256 * 1024; // Leading bytes kept for magic byte, signature and URL checks
         private const int TextSnippetCaptureSize = 64 * 1024; // 64 KB for text/script snippet extraction
+
+        private static readonly byte[] DosStubBytes = Encoding.ASCII.GetBytes("This program cannot be run in DOS mode");
 
         public async Task<StreamingScanResult> InspectStreamAsync(
             Stream stream, 
             CancellationToken cancellationToken = default)
         {
             var byteCounts = new long[256];
-            byte[] headerBuffer = new byte[HeaderCaptureSize];
+            byte[] headerBuffer = new byte[stream.CanSeek ? (int)Math.Min(stream.Length, HeaderCaptureSize) : HeaderCaptureSize];
             int headerBytesCaptured = 0;
 
-            byte[] textSnippetBuffer = new byte[TextSnippetCaptureSize];
-            int textSnippetBytesCaptured = 0;
+            // DOS stub search carries the tail of each chunk over, so a stub split across two chunks is still found
+            int overlap = DosStubBytes.Length - 1;
+            byte[] seam = new byte[overlap * 2];
+            int seamLength = 0;
+            long dosStubOffset = -1;
+            var blockCounts = new int[256];
 
             using var sha256 = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             byte[] rentedBuffer = ArrayPool<byte>.Shared.Rent(ChunkSize);
@@ -38,29 +44,45 @@ namespace FileAnomalyScanner.Services
                 int bytesRead;
                 while ((bytesRead = await stream.ReadAsync(rentedBuffer.AsMemory(0, ChunkSize), cancellationToken)) > 0)
                 {
+                    if (dosStubOffset < 0)
+                    {
+                        int head = Math.Min(overlap, bytesRead);
+                        Buffer.BlockCopy(rentedBuffer, 0, seam, seamLength, head);
+                        int seamHit = seam.AsSpan(0, seamLength + head).IndexOf(DosStubBytes);
+                        int hit = rentedBuffer.AsSpan(0, bytesRead).IndexOf(DosStubBytes);
+                        if (seamHit >= 0) dosStubOffset = totalBytes - seamLength + seamHit;
+                        else if (hit >= 0) dosStubOffset = totalBytes + hit;
+
+                        if (bytesRead >= overlap)
+                        {
+                            Buffer.BlockCopy(rentedBuffer, bytesRead - overlap, seam, 0, overlap);
+                            seamLength = overlap;
+                        }
+                        else
+                        {
+                            // Short read: keep the last bytes of what the seam now holds
+                            int held = seamLength + head;
+                            int keep = Math.Min(overlap, held);
+                            Buffer.BlockCopy(seam, held - keep, seam, 0, keep);
+                            seamLength = keep;
+                        }
+                    }
+
                     totalBytes += bytesRead;
 
                     // 1. Incrementally hash without storing bytes in memory
                     sha256.AppendData(rentedBuffer, 0, bytesRead);
 
                     // 2. Capture header bytes for MagicByteValidator and PE checks
-                    if (headerBytesCaptured < HeaderCaptureSize)
+                    if (headerBytesCaptured < headerBuffer.Length)
                     {
-                        int toCopy = Math.Min(bytesRead, HeaderCaptureSize - headerBytesCaptured);
+                        int toCopy = Math.Min(bytesRead, headerBuffer.Length - headerBytesCaptured);
                         Buffer.BlockCopy(rentedBuffer, 0, headerBuffer, headerBytesCaptured, toCopy);
                         headerBytesCaptured += toCopy;
                     }
 
-                    // 3. Capture text snippet for AST / URL inspection
-                    if (textSnippetBytesCaptured < TextSnippetCaptureSize)
-                    {
-                        int toCopy = Math.Min(bytesRead, TextSnippetCaptureSize - textSnippetBytesCaptured);
-                        Buffer.BlockCopy(rentedBuffer, 0, textSnippetBuffer, textSnippetBytesCaptured, toCopy);
-                        textSnippetBytesCaptured += toCopy;
-                    }
-
-                    // 4. Update frequency histogram and calculate local chunk entropy
-                    var blockCounts = new int[256];
+                    // 3. Update frequency histogram and calculate local chunk entropy
+                    Array.Clear(blockCounts);
                     for (int i = 0; i < bytesRead; i++)
                     {
                         byte b = rentedBuffer[i];
@@ -90,22 +112,12 @@ namespace FileAnomalyScanner.Services
                 string hashString = Convert.ToHexString(sha256.GetHashAndReset()).ToLowerInvariant();
 
                 // Format actual captured header
-                byte[] actualHeader = new byte[headerBytesCaptured];
-                Buffer.BlockCopy(headerBuffer, 0, actualHeader, 0, headerBytesCaptured);
+                byte[] actualHeader = headerBytesCaptured == headerBuffer.Length
+                    ? headerBuffer
+                    : headerBuffer.AsSpan(0, headerBytesCaptured).ToArray();
 
-                // Decode text snippet
-                string textSnippet = string.Empty;
-                if (textSnippetBytesCaptured > 0)
-                {
-                    try
-                    {
-                        textSnippet = Encoding.UTF8.GetString(textSnippetBuffer, 0, textSnippetBytesCaptured);
-                    }
-                    catch
-                    {
-                        textSnippet = Encoding.ASCII.GetString(textSnippetBuffer, 0, textSnippetBytesCaptured);
-                    }
-                }
+                // Decode text snippet for AST inspection
+                string textSnippet = Encoding.UTF8.GetString(actualHeader, 0, Math.Min(actualHeader.Length, TextSnippetCaptureSize));
 
                 return new StreamingScanResult(
                     hashString,
@@ -114,21 +126,14 @@ namespace FileAnomalyScanner.Services
                     actualHeader,
                     totalBytes,
                     hasHighEntropyBlock,
-                    textSnippet
+                    textSnippet,
+                    dosStubOffset
                 );
             }
             finally
             {
                 ArrayPool<byte>.Shared.Return(rentedBuffer);
             }
-        }
-
-        public async Task<StreamingScanResult> InspectBytesAsync(
-            byte[] bytes, 
-            CancellationToken cancellationToken = default)
-        {
-            using var ms = new MemoryStream(bytes, writable: false);
-            return await InspectStreamAsync(ms, cancellationToken);
         }
 
         private static double CalculateEntropyFromHistogram(long[] counts, long total)

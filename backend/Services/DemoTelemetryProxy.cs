@@ -34,6 +34,10 @@ namespace FileAnomalyScanner.Services
             var fn = (fileName ?? string.Empty).Trim().ToLowerInvariant();
             var rp = (relativePath ?? string.Empty).Trim().ToLowerInvariant().Replace('\\', '/');
 
+            // Only the bundled demo folder is mapped. A user's own file that happens to share
+            // one of these names must be judged by its real hash.
+            if (!rp.StartsWith("demofolder/") && !rp.Contains("/demofolder/")) return null;
+
             // 1. Masqueraded PE (logo_banner.png) -> WannaCry Primary
             if (fn == "logo_banner.png" || rp.EndsWith("/logo_banner.png") || rp == "logo_banner.png")
             {

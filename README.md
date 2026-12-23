@@ -47,7 +47,7 @@ The scanner checks files against **70+ industry-leading antivirus engines** (inc
 - **Instant SHA-256 Calculation**: Automatically generates cryptographic SHA-256 hashes for all selected or dropped files during a single stream traversal.
 - **Multi-Engine AV Lookup**: Queries the VirusTotal v3 REST API to retrieve real-time detection ratios (e.g., `58/72 AV Engines Malicious`).
 - **Vendor Detections Modal**: Clicking any VirusTotal detection badge opens an interactive breakdown displaying the exact malware signature identified by each antivirus vendor.
-- **Smart Rate-Limit Guard & Caching**: Designed for VirusTotal's free community tier (4 queries/min, 500/day). Uses in-memory caching and prioritizes anomalous files so scans complete without unnecessary delay.
+- **Smart Rate-Limit Guard & Caching**: Designed for VirusTotal's free community tier (4 queries/min, 500/day). Results are cached for the session, the most suspicious files are looked up first (up to 4 at a time), and lookups pause for 60 seconds after a rate limit instead of slowing the scan down.
 - **Zero-Key Fallback**: Even without an API key, SHA-256 hashes are computed for every file with a 1-click **Lookup on VirusTotal** link to view or submit files on the web.
 
 ### 2. Google Safe Browsing v4 Threat Intelligence
@@ -62,6 +62,8 @@ Weaponized files (such as PowerShell droppers, batch files, macros, PDFs, or HTM
 
 ### 3. Zero-OOM Streaming File Inspector & Large File Architecture
 Handling multi-gigabyte files (such as 50 GB+ disk images or large archives) can create memory exhaustion risks. The streaming pipeline incorporates:
+- **Parallel, Size-Aware Batches**: The UI sends batches of at most 100 files or 32 MB, three at a time, and the engine analyzes files on all but one CPU core. Files larger than 2 GB are reported as "Not Scanned".
+- **Fault Isolation**: A locked or changed file is reported as "Not Scanned" while the rest of the scan continues. A cancelled scan keeps its results so far.
 - **`ArrayPool<byte>` Buffer Pooling**: Reads streams in 64 KB rented chunks without allocating on the Large Object Heap (LOH).
 - **Single-Pass Shannon Entropy Histogram**: Computes mathematically exact Shannon entropy across any file size using a streaming `long[256]` byte frequency histogram:
   $$H = -\sum_{i=0}^{255} p_i \log_2(p_i)$$
@@ -120,7 +122,7 @@ An in-depth security posture assessment was conducted across the scanner archite
 | Domain | Risk Description | Severity | Implemented Mitigations | Recommended Best Practice |
 | :--- | :--- | :--- | :--- | :--- |
 | **API Key Storage** | Plaintext keys in local configuration file (`security-settings.json`). | Medium | Excluded from git via `.gitignore`; masked in all API responses (`••••••••abcd`); environment variable overrides supported. | Use Windows DPAPI (`ProtectedData`) for encryption at rest; restrict file permissions to current user SID. |
-| **Local Web API** | Embedded ASP.NET Core Web API on loopback `127.0.0.1:5000` with permissive CORS. | Medium | Bound strictly to loopback (`127.0.0.1`); requests cannot originate from external LAN hosts. | Restrict CORS policy to exact origins (`http://localhost:5000`, `http://127.0.0.1:5000`); add startup session authentication token for desktop WebView2 requests. |
+| **Local Web API** | Embedded ASP.NET Core Web API on loopback `127.0.0.1:5000`. | Medium | Bound strictly to loopback (`127.0.0.1`); requests cannot originate from external LAN hosts; no cross-origin access (CORS disabled); unknown `Host` headers rejected. | Add startup session authentication token for desktop WebView2 requests. |
 | **File Eradication** | Arbitrary file deletion or path traversal via `POST /api/sandbox/remediate`. | High | Strict path validation (`ValidatePathSafety` blocks root, Windows, System32, Program Files, AppDir); optional SHA-256 pre-check prevents shredding modified files. | Log all eradication actions with timestamp and operator details to a dedicated audit log. |
 | **Cloud Sample Upload** | Leaking sensitive, proprietary, or personal files to VirusTotal cloud repositories. | High | Zero automatic uploads; hash lookups are strictly metadata-only; full binary upload requires explicit confirmation in the Privacy Consent Modal. | Avoid uploading files from known sensitive directories (e.g., containing `.env`, `.pem`, `id_rsa`, or database files). |
 | **Archive Hazards** | Malicious archives containing Zip-Slip directory traversal or Zip-Bombs. | High | In-memory stream parsing only; files are never written to disk during inspection; entry count capped at 5,000; compression ratios > 100:1 flagged. | Current controls are robust; maintain in-memory inspection boundaries. |
@@ -135,8 +137,9 @@ An in-depth security posture assessment was conducted across the scanner archite
 
 #### 2. Localhost API & Cross-Origin Requests
 * **Current Implementation**: `DesktopHost` binds to `http://127.0.0.1:5000` to serve the local React SPA and receive file scan requests.
-* **Residual Risk**: A malicious website visited in a standard web browser on the same host could attempt to make cross-origin `fetch` requests to `http://127.0.0.1:5000`.
-* **Mitigation Recommendation**: In addition to loopback binding, restrict the CORS policy strictly to `http://localhost:5000` and `http://127.0.0.1:5000`, and implement an internal anti-CSRF request header for remediation calls.
+  CORS is disabled, so browsers block other websites from calling the JSON endpoints (including file remediation), and requests with a foreign `Host` header are rejected to prevent DNS rebinding.
+* **Residual Risk**: Other local programs running as the same user can still call the API.
+* **Mitigation Recommendation**: Add a per-startup session token to desktop WebView2 requests.
 
 #### 3. File Remediation & Destructive Action Safeguards
 * **Current Implementation**: The remediation engine implements defensive guardrails in `FileRemediationService.ValidatePathSafety`:

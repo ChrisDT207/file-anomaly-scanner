@@ -2694,3 +2694,32 @@ body {
   border-bottom-right-radius: 8px;
   flex-shrink: 0;
 }
+
+/* Scan progress & table paging */
+.scan-progress,
+.table-pager {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 10px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.table-pager {
+  justify-content: flex-end;
+}
+
+.scan-progress-track {
+  flex: 1;
+  height: 8px;
+  border-radius: 4px;
+  background-color: var(--surface-tertiary);
+  overflow: hidden;
+}
+
+.scan-progress-fill {
+  height: 100%;
+  background-color: var(--primary-btn-bg);
+  transition: width 0.2s ease;
+}

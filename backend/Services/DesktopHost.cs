@@ -4,7 +4,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
-using Microsoft.AspNetCore.Http.Features;
+using System.Net.Http;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.FileProviders;
 using Microsoft.Extensions.Hosting;
@@ -20,6 +20,9 @@ namespace FileAnomalyScanner.Services
 
         public static string BaseUrl { get; } = "http://127.0.0.1:5000";
 
+        // The UI sends batches of about 32 MB; only a single large file makes a request bigger. Keep in sync with apiService.js.
+        public const long MaxScanRequestBytes = 2050L * 1024 * 1024;
+
         public static async Task StartAsync()
         {
             if (_app != null) return;
@@ -34,27 +37,16 @@ namespace FileAnomalyScanner.Services
 
             builder.WebHost.UseUrls(BaseUrl);
 
-            builder.Services.Configure<FormOptions>(options =>
-            {
-                options.MultipartBodyLengthLimit = 100 * 1024 * 1024;
-                options.ValueLengthLimit = int.MaxValue;
-                options.MultipartHeadersLengthLimit = int.MaxValue;
-            });
+            // The API can delete files, so other websites must not reach it: no CORS, and only local host names (blocks DNS rebinding)
+            builder.Configuration["AllowedHosts"] = "127.0.0.1;localhost";
 
-            builder.Services.AddCors(options =>
-            {
-                options.AddPolicy("AllowAll", policy =>
-                {
-                    policy.AllowAnyOrigin()
-                          .AllowAnyMethod()
-                          .AllowAnyHeader();
-                });
-            });
-
-            builder.Services.AddHttpClient();
             builder.Services.AddSingleton<ISecuritySettingsService, SecuritySettingsService>();
-            builder.Services.AddHttpClient<IVirusTotalService, VirusTotalService>();
-            builder.Services.AddHttpClient<ISafeBrowsingService, SafeBrowsingService>();
+
+            // Singletons, so their result caches and rate-limit state last for the whole session
+            builder.Services.AddSingleton<IVirusTotalService>(sp =>
+                new VirusTotalService(CreateHttpClient(), sp.GetRequiredService<ISecuritySettingsService>()));
+            builder.Services.AddSingleton<ISafeBrowsingService>(sp =>
+                new SafeBrowsingService(CreateHttpClient(), sp.GetRequiredService<ISecuritySettingsService>()));
 
             builder.Services.AddSingleton<IMagicByteValidator, MagicByteValidator>();
             builder.Services.AddSingleton<IEntropyCalculator, EntropyCalculator>();
@@ -69,8 +61,6 @@ namespace FileAnomalyScanner.Services
             builder.Services.AddControllers();
 
             _app = builder.Build();
-
-            _app.UseCors("AllowAll");
 
             var wwwrootDir = Path.Combine(AppContext.BaseDirectory, "wwwroot");
             if (Directory.Exists(wwwrootDir))
@@ -97,6 +87,9 @@ namespace FileAnomalyScanner.Services
 
             await _app.StartAsync(_cts.Token);
         }
+
+        private static HttpClient CreateHttpClient() =>
+            new(new SocketsHttpHandler { PooledConnectionLifetime = TimeSpan.FromMinutes(5) });
 
         public static async Task StopAsync()
         {

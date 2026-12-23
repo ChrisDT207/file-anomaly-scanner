@@ -59,11 +59,11 @@ namespace FileAnomalyScanner.Services
                     $"Excessive entropy ({entropy:F2}/8.00) in executable binary. Indicates packed, obfuscated, or encrypted payload sections (common in crypters/ransomware).");
             }
 
-            bool isImage = ext is ".bmp" or ".gif";
+            bool isImage = ext is ".bmp"; // GIF is LZW-compressed, so high entropy is normal there
             if (isImage && entropy >= 7.70)
             {
                 return (true, AnomalySeverity.Medium,
-                    $"Unusually high entropy ({entropy:F2}/8.00) for standard uncompressed/lightly-compressed image format. Potential steganographic carrier or payload container.");
+                    $"Unusually high entropy ({entropy:F2}/8.00) for uncompressed image format. Potential steganographic carrier or payload container.");
             }
 
             return (false, AnomalySeverity.Info, $"Entropy ({entropy:F2}/8.00) is within normal variance for '{ext}'.");

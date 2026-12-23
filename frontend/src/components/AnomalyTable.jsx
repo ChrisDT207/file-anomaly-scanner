@@ -1,7 +1,10 @@
-import React, { useState } from 'react';
+import React, { useState, useMemo } from 'react';
 import VendorDetectionsModal from './VendorDetectionsModal';
 import UploadConsentModal from './UploadConsentModal';
 import CloudSandboxModal from './CloudSandboxModal';
+
+// Rendering tens of thousands of rows at once freezes the window
+const ROWS_PER_PAGE = 100;
 
 export default function AnomalyTable({ anomalies, summary, files, fileItems = [], onLog }) {
   const [activeTab, setActiveTab] = useState('threats'); // 'threats' | 'allFiles'
@@ -14,12 +17,13 @@ export default function AnomalyTable({ anomalies, summary, files, fileItems = []
   const [eradicatedPaths, setEradicatedPaths] = useState(new Set());
   const [dismissedItems, setDismissedItems] = useState(new Set());
   const [copiedHash, setCopiedHash] = useState(null);
+  const [page, setPage] = useState(0);
 
   const getFileObject = (item) => {
     if (!fileItems || fileItems.length === 0 || !item) return null;
-    const match = fileItems.find(
-      (f) => f.relativePath === item.filePath || f.file?.name === item.fileName
-    );
+    // Match by full path only: a name match could upload a different file. Archive findings read "archive -> entry".
+    const path = (item.filePath || '').split(' -> ')[0];
+    const match = fileItems.find((f) => f.relativePath === path);
     return match ? match.file : null;
   };
 
@@ -38,7 +42,7 @@ export default function AnomalyTable({ anomalies, summary, files, fileItems = []
     setTimeout(() => setCopiedHash(null), 2000);
   };
 
-  const filteredAnomalies = (anomalies || []).filter((item) => {
+  const filteredAnomalies = useMemo(() => (anomalies || []).filter((item) => {
     if (severityFilter !== 'ALL') {
       const targetSeverity = parseInt(severityFilter, 10);
       if (item.severity !== targetSeverity) return false;
@@ -61,9 +65,9 @@ export default function AnomalyTable({ anomalies, summary, files, fileItems = []
     }
 
     return true;
-  });
+  }), [anomalies, severityFilter, categoryFilter, searchTerm]);
 
-  const filteredFiles = (files || []).filter((file) => {
+  const filteredFiles = useMemo(() => (files || []).filter((file) => {
     if (searchTerm.trim() !== '') {
       const term = searchTerm.toLowerCase();
       const inPath = (file.filePath || '').toLowerCase().includes(term);
@@ -73,18 +77,24 @@ export default function AnomalyTable({ anomalies, summary, files, fileItems = []
       if (!inPath && !inName && !inHash && !inStatus) return false;
     }
     return true;
-  });
+  }), [files, searchTerm]);
+
+  const activeRows = activeTab === 'threats' ? filteredAnomalies : filteredFiles;
+  const pageCount = Math.max(1, Math.ceil(activeRows.length / ROWS_PER_PAGE));
+  const currentPage = Math.min(page, pageCount - 1);
+  const pageStart = currentPage * ROWS_PER_PAGE;
+  const visibleRows = activeRows.slice(pageStart, pageStart + ROWS_PER_PAGE);
 
   const exportReportJson = () => {
-    const dataStr =
-      'data:text/json;charset=utf-8,' +
-      encodeURIComponent(JSON.stringify({ summary, anomalies, files }, null, 2));
+    const blob = new Blob([JSON.stringify({ summary, anomalies, files }, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
     const downloadAnchor = document.createElement('a');
-    downloadAnchor.setAttribute('href', dataStr);
+    downloadAnchor.setAttribute('href', url);
     downloadAnchor.setAttribute('download', `SecurityThreatReport_${Date.now()}.json`);
     document.body.appendChild(downloadAnchor);
     downloadAnchor.click();
     downloadAnchor.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
   };
 
   const renderVtBadge = (item) => {
@@ -212,14 +222,14 @@ export default function AnomalyTable({ anomalies, summary, files, fileItems = []
           <button
             type="button"
             className={`tab-btn ${activeTab === 'threats' ? 'active' : ''}`}
-            onClick={() => setActiveTab('threats')}
+            onClick={() => { setActiveTab('threats'); setPage(0); }}
           >
             Threats &amp; Anomalies ({anomalies ? anomalies.length : 0})
           </button>
           <button
             type="button"
             className={`tab-btn ${activeTab === 'allFiles' ? 'active' : ''}`}
-            onClick={() => setActiveTab('allFiles')}
+            onClick={() => { setActiveTab('allFiles'); setPage(0); }}
           >
             All Scanned Files &amp; Hashes ({files ? files.length : 0})
           </button>
@@ -263,6 +273,12 @@ export default function AnomalyTable({ anomalies, summary, files, fileItems = []
               {summary.safeBrowsingThreatCount || 0}
             </span>
           </div>
+          {summary.skippedFilesCount > 0 && (
+            <div className="summary-item">
+              <span className="summary-label">Not Scanned:</span>
+              <span className="summary-val font-bold">{summary.skippedFilesCount}</span>
+            </div>
+          )}
           {summary.novelZeroDayThreatCount > 0 && (
             <div className="summary-item">
               <span className="summary-label">Zero-Day Suspicion:</span>
@@ -273,7 +289,7 @@ export default function AnomalyTable({ anomalies, summary, files, fileItems = []
           )}
           <div className="summary-item">
             <span className="summary-label">Duration:</span>
-            <span className="summary-val">{summary.durationMs} ms</span>
+            <span className="summary-val">{(summary.durationMs / 1000).toFixed(1)} s</span>
           </div>
         </div>
       )}
@@ -287,7 +303,7 @@ export default function AnomalyTable({ anomalies, summary, files, fileItems = []
               <select
                 id="severitySelect"
                 value={severityFilter}
-                onChange={(e) => setSeverityFilter(e.target.value)}
+                onChange={(e) => { setSeverityFilter(e.target.value); setPage(0); }}
                 className="filter-select"
               >
                 <option value="ALL">All Severities</option>
@@ -304,7 +320,7 @@ export default function AnomalyTable({ anomalies, summary, files, fileItems = []
               <select
                 id="categorySelect"
                 value={categoryFilter}
-                onChange={(e) => setCategoryFilter(e.target.value)}
+                onChange={(e) => { setCategoryFilter(e.target.value); setPage(0); }}
                 className="filter-select"
               >
                 <option value="ALL">All Types</option>
@@ -324,7 +340,7 @@ export default function AnomalyTable({ anomalies, summary, files, fileItems = []
             className="search-input"
             placeholder="Search by filename, path, SHA-256 hash, or rule..."
             value={searchTerm}
-            onChange={(e) => setSearchTerm(e.target.value)}
+            onChange={(e) => { setSearchTerm(e.target.value); setPage(0); }}
           />
         </div>
 
@@ -363,7 +379,7 @@ export default function AnomalyTable({ anomalies, summary, files, fileItems = []
                   </td>
                 </tr>
               ) : (
-                filteredAnomalies.map((item, index) => {
+                visibleRows.map((item, index) => {
                   const isEradicated = item.filePath && eradicatedPaths.has(item.filePath);
                   const isDismissed = (item.filePath && dismissedItems.has(item.filePath)) ||
                                       (item.sha256Hash && dismissedItems.has(item.sha256Hash));
@@ -480,7 +496,7 @@ export default function AnomalyTable({ anomalies, summary, files, fileItems = []
                   </td>
                 </tr>
               ) : (
-                filteredFiles.map((file, index) => {
+                visibleRows.map((file, index) => {
                   const sha = file.sha256 || '';
                   const shortSha = sha.length > 14 ? `${sha.slice(0, 10)}...` : sha;
                   const isFileEradicated = file.filePath && eradicatedPaths.has(file.filePath);
@@ -493,6 +509,7 @@ export default function AnomalyTable({ anomalies, summary, files, fileItems = []
                           <span className="badge badge-eradicated">ERADICATED</span>
                         ) : (
                           <span
+                            title={file.skippedReason ? `Not scanned: ${file.skippedReason}` : undefined}
                             className={`badge ${
                               isMalicious
                                 ? 'badge-sev-4'
@@ -561,13 +578,37 @@ export default function AnomalyTable({ anomalies, summary, files, fileItems = []
                           )
                         )}
                       </td>
-                      <td>{renderSafeBrowsingBadge(file) || <span className="badge-pass">Clean</span>}</td>
+                      <td>{renderSafeBrowsingBadge(file) || <span className="badge-disabled" title="No links were checked for this file">—</span>}</td>
                     </tr>
                   );
                 })
               )}
             </tbody>
           </table>
+        </div>
+      )}
+
+      {pageCount > 1 && (
+        <div className="table-pager">
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => setPage(currentPage - 1)}
+            disabled={currentPage === 0}
+          >
+            Previous
+          </button>
+          <span>
+            {pageStart + 1}–{pageStart + visibleRows.length} of {activeRows.length}
+          </span>
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => setPage(currentPage + 1)}
+            disabled={currentPage >= pageCount - 1}
+          >
+            Next
+          </button>
         </div>
       )}
 

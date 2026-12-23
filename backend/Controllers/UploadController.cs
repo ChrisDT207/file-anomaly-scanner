@@ -7,6 +7,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using FileAnomalyScanner.Interfaces;
 using FileAnomalyScanner.Models;
+using FileAnomalyScanner.Services;
 
 namespace FileAnomalyScanner.Controllers
 {
@@ -32,10 +33,12 @@ namespace FileAnomalyScanner.Controllers
         }
 
         [HttpPost("scan")]
-        [RequestSizeLimit(100 * 1024 * 1024)] 
+        [RequestSizeLimit(DesktopHost.MaxScanRequestBytes)]
+        [RequestFormLimits(MultipartBodyLengthLimit = DesktopHost.MaxScanRequestBytes, MemoryBufferThreshold = 4 * 1024 * 1024)]
         public async Task<ActionResult<ScanReportDto>> ScanFiles(
             [FromForm] List<IFormFile> files,
             [FromForm] List<string>? paths = null,
+            [FromForm] int totalFiles = 0,
             CancellationToken cancellationToken = default)
         {
             if (files == null || files.Count == 0)
@@ -56,23 +59,16 @@ namespace FileAnomalyScanner.Controllers
                     ? paths[i]
                     : formFile.FileName;
 
-                byte[] fileBytes;
-                using (var ms = new MemoryStream())
-                {
-                    await formFile.CopyToAsync(ms, cancellationToken);
-                    fileBytes = ms.ToArray();
-                }
-
                 items.Add(new FileScanItem
                 {
                     FileName = formFile.FileName,
                     RelativePath = relativePath,
                     SizeBytes = formFile.Length,
-                    Content = fileBytes
+                    OpenRead = formFile.OpenReadStream
                 });
             }
 
-            var report = await _scannerManager.ScanBatchAsync(items, cancellationToken);
+            var report = await _scannerManager.ScanBatchAsync(items, Math.Max(totalFiles, items.Count), cancellationToken);
             return Ok(report);
         }
 

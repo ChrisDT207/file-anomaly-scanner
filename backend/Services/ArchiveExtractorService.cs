@@ -25,9 +25,9 @@ namespace FileAnomalyScanner.Services
             ".mshxml", ".msh1xml", ".msh2xml", ".dll", ".sys", ".hta", ".cpl", ".inf", ".reg"
         };
 
-        public bool IsSupportedArchive(string fileName, byte[] content)
+        public bool IsSupportedArchive(string fileName, byte[] header)
         {
-            if (content == null || content.Length < 4) return false;
+            if (header == null || header.Length < 4) return false;
 
             var ext = Path.GetExtension(fileName).ToLowerInvariant();
             if (ext is ".zip" or ".jar" or ".war" or ".apk" or ".nupkg" or ".docx" or ".xlsx" or ".pptx")
@@ -36,22 +36,16 @@ namespace FileAnomalyScanner.Services
             }
 
             // Check PK header magic bytes (50 4B 03 04)
-            return content[0] == 0x50 && content[1] == 0x4B && content[2] == 0x03 && content[3] == 0x04;
+            return header[0] == 0x50 && header[1] == 0x4B && header[2] == 0x03 && header[3] == 0x04;
         }
 
-        public List<FileAnomalyRecord> InspectArchive(string parentPath, string fileName, byte[] content)
+        public List<FileAnomalyRecord> InspectArchive(string parentPath, string fileName, Stream content)
         {
             var anomalies = new List<FileAnomalyRecord>();
 
-            if (!IsSupportedArchive(fileName, content))
-            {
-                return anomalies;
-            }
-
             try
             {
-                using var memoryStream = new MemoryStream(content, writable: false);
-                using var archive = new ZipArchive(memoryStream, ZipArchiveMode.Read, leaveOpen: false);
+                using var archive = new ZipArchive(content, ZipArchiveMode.Read, leaveOpen: true);
 
                 if (archive.Entries.Count > MaxEntryCount)
                 {

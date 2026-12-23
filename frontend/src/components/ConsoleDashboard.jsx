@@ -1,13 +1,14 @@
 import React, { useRef, useEffect, useState } from 'react';
 
 export default function ConsoleDashboard({ logs, onClearLogs }) {
-  const consoleEndRef = useRef(null);
+  const consoleBoxRef = useRef(null);
   const [autoScroll, setAutoScroll] = useState(true);
   const [copied, setCopied] = useState(false);
 
   useEffect(() => {
-    if (autoScroll && consoleEndRef.current) {
-      consoleEndRef.current.scrollIntoView({ behavior: 'smooth' });
+    // Scroll only the console box; scrollIntoView would also move the page
+    if (autoScroll && consoleBoxRef.current) {
+      consoleBoxRef.current.scrollTop = consoleBoxRef.current.scrollHeight;
     }
   }, [logs, autoScroll]);
 
@@ -39,7 +40,7 @@ export default function ConsoleDashboard({ logs, onClearLogs }) {
         </div>
       </div>
 
-      <div className="console-box" id="consoleOutput">
+      <div className="console-box" id="consoleOutput" ref={consoleBoxRef}>
         {logs.length === 0 ? (
           <div className="console-empty">Console ready. Select or drop a folder to begin.</div>
         ) : (
@@ -61,7 +62,6 @@ export default function ConsoleDashboard({ logs, onClearLogs }) {
             );
           })
         )}
-        <div ref={consoleEndRef} />
       </div>
     </div>
   );

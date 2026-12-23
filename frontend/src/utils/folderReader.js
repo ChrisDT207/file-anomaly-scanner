@@ -30,51 +30,44 @@ async function readAllEntriesFromReader(reader) {
 }
 
 /**
- * Recursively traverses a FileSystemEntry (file or directory).
+ * Recursively traverses a FileSystemEntry (file or directory), adding every file to `records`.
  *
  * @param {FileSystemEntry} entry
  * @param {string} parentPath
+ * @param {Array<{ file: File, relativePath: string }>} records
  * @param {Function} onProgress
- * @returns {Promise<Array<{ file: File, relativePath: string }>>}
  */
-async function traverseEntry(entry, parentPath = '', onProgress = null) {
+async function traverseEntry(entry, parentPath, records, onProgress) {
   const currentPath = parentPath ? `${parentPath}/${entry.name}` : entry.name;
 
   if (entry.isFile) {
-    return new Promise((resolve, reject) => {
-      entry.file(
-        (file) => {
-          if (onProgress) {
-            onProgress(currentPath);
-          }
-          resolve([{ file, relativePath: currentPath }]);
-        },
-        (error) => {
-          console.warn(`Could not read file entry: ${currentPath}`, error);
-          resolve([]);
-        }
-      );
+    const file = await new Promise((resolve) => {
+      entry.file(resolve, (error) => {
+        console.warn(`Could not read file entry: ${currentPath}`, error);
+        resolve(null);
+      });
     });
+    if (file) {
+      records.push({ file, relativePath: currentPath });
+      onProgress?.(currentPath);
+    }
+    return;
   }
 
   if (entry.isDirectory) {
     try {
-      const reader = entry.createReader();
-      const childEntries = await readAllEntriesFromReader(reader);
-
-      const results = [];
-      for (const child of childEntries) {
-        const childFiles = await traverseEntry(child, currentPath, onProgress);
-        results.push(...childFiles);
+      const childEntries = await readAllEntriesFromReader(entry.createReader());
+      // Files of one folder are opened together; subfolders follow one by one to bound the open handles
+      await Promise.all(
+        childEntries.filter((e) => e.isFile).map((e) => traverseEntry(e, currentPath, records, onProgress))
+      );
+      for (const child of childEntries.filter((e) => e.isDirectory)) {
+        await traverseEntry(child, currentPath, records, onProgress);
       }
-      return results;
     } catch (err) {
       console.warn(`Error reading directory: ${currentPath}`, err);
-      return [];
     }
   }
-
-  return [];
 }
 
 /**
@@ -110,8 +103,7 @@ export async function readDroppedEntries(dataTransferItems, onProgress = null) {
   }
 
   for (const entry of entriesToProcess) {
-    const files = await traverseEntry(entry, '', onProgress);
-    fileRecords.push(...files);
+    await traverseEntry(entry, '', fileRecords, onProgress);
   }
 
   if (!rootFolderName && fileRecords.length > 0) {

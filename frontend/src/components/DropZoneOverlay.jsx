@@ -44,10 +44,15 @@ export default function DropZoneOverlay({
       addLog('[DROP] Folder/items dropped. Initiating recursive directory traversal...');
       setTraversalProgress('Scanning directory entries...');
 
+      let lastUpdate = 0;
       try {
         const { folderName, files } = await readDroppedEntries(
           e.dataTransfer.items,
           (discoveredPath) => {
+            // Re-rendering for every single file would make large folders crawl
+            const now = performance.now();
+            if (now - lastUpdate < 100) return;
+            lastUpdate = now;
             setTraversalProgress(`Discovered: ${discoveredPath}`);
           }
         );
